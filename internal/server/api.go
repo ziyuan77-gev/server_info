@@ -14,24 +14,24 @@ import (
 
 // NodeView is the public representation of a node (no secrets).
 type NodeView struct {
-	ID        string           `json:"id"`
-	Hostname  string           `json:"hostname"`
-	OS        string           `json:"os"`
-	OSName    string           `json:"os_name"`
-	Arch      string           `json:"arch"`
-	Kernel    string           `json:"kernel"`
-	Agent     string           `json:"agent_version"`
-	Online    bool             `json:"online"`
-	Uptime    uint64           `json:"uptime"`
-	FirstSeen int64            `json:"first_seen"`
-	LastSeen  int64            `json:"last_seen"`
-	CPU       protocol.CPU     `json:"cpu"`
-	Memory    protocol.Memory  `json:"memory"`
-	Swap      protocol.Swap    `json:"swap"`
-	Disks     []protocol.Disk  `json:"disks"`
-	Network   protocol.Network `json:"network"`
-	Load      *protocol.Load   `json:"load,omitempty"`
-	History   []Sample         `json:"history"`
+	ID        string             `json:"id"`
+	Hostname  string             `json:"hostname"`
+	OS        string             `json:"os"`
+	OSName    string             `json:"os_name"`
+	Arch      string             `json:"arch"`
+	Kernel    string             `json:"kernel"`
+	Agent     string             `json:"agent_version"`
+	Online    bool               `json:"online"`
+	Uptime    uint64             `json:"uptime"`
+	FirstSeen int64              `json:"first_seen"`
+	LastSeen  int64              `json:"last_seen"`
+	CPU       protocol.CPU       `json:"cpu"`
+	Memory    protocol.Memory    `json:"memory"`
+	Swap      protocol.Swap      `json:"swap"`
+	Disk      protocol.DiskUsage `json:"disk"`
+	Network   protocol.Network   `json:"network"`
+	Load      *protocol.Load     `json:"load,omitempty"`
+	History   []Sample           `json:"history"`
 }
 
 // Summary aggregates the fleet for the dashboard header.
@@ -72,7 +72,7 @@ func (s *Server) snapshot(withHistory bool, maxPoints int) Snapshot {
 			ID: n.NodeID, Hostname: n.Hostname, OS: n.OS, OSName: n.OSName, Arch: n.Arch,
 			Kernel: n.Kernel, Agent: n.Agent, Online: online, Uptime: n.Uptime,
 			FirstSeen: n.FirstSeen.Unix(), LastSeen: n.LastSeen.Unix(),
-			CPU: n.CPU, Memory: n.Memory, Swap: n.Swap, Disks: n.Disks, Network: n.Network, Load: n.Load,
+			CPU: n.CPU, Memory: n.Memory, Swap: n.Swap, Disk: n.Disk, Network: n.Network, Load: n.Load,
 			History: []Sample{},
 		}
 		if withHistory {
@@ -87,10 +87,8 @@ func (s *Server) snapshot(withHistory bool, maxPoints int) Snapshot {
 			out.Stats.MemTotal += n.Memory.Total
 			out.Stats.SwapUsed += n.Swap.Used
 			out.Stats.SwapTotal += n.Swap.Total
-			for _, d := range n.Disks {
-				out.Stats.DiskUsed += d.Used
-				out.Stats.DiskTotal += d.Total
-			}
+			out.Stats.DiskUsed += n.Disk.Used
+			out.Stats.DiskTotal += n.Disk.Total
 		}
 		out.Nodes = append(out.Nodes, view)
 	}
@@ -127,7 +125,7 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
 		ID: n.NodeID, Hostname: n.Hostname, OS: n.OS, OSName: n.OSName, Arch: n.Arch,
 		Kernel: n.Kernel, Agent: n.Agent, Online: s.store.IsOnline(n), Uptime: n.Uptime,
 		FirstSeen: n.FirstSeen.Unix(), LastSeen: n.LastSeen.Unix(),
-		CPU: n.CPU, Memory: n.Memory, Swap: n.Swap, Disks: n.Disks, Network: n.Network,
+		CPU: n.CPU, Memory: n.Memory, Swap: n.Swap, Disk: n.Disk, Network: n.Network,
 		Load: n.Load, History: append([]Sample{}, n.History...),
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node": view})

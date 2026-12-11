@@ -111,12 +111,19 @@ func (c *Collector) Collect() protocol.Report {
 		rep.Swap = sw
 	}
 	if disks, err := readDisks(); err == nil {
+		var total, used uint64
 		for i := range disks {
 			if disks[i].Total > 0 {
 				disks[i].Percent = clampPct(float64(disks[i].Used) / float64(disks[i].Total) * 100)
 			}
+			total += disks[i].Total
+			used += disks[i].Used
 		}
 		rep.Disks = disks
+		rep.Disk = protocol.DiskUsage{Total: total, Used: used, Count: len(disks)}
+		if total > 0 {
+			rep.Disk.Percent = clampPct(float64(used) / float64(total) * 100)
+		}
 	}
 	return rep
 }

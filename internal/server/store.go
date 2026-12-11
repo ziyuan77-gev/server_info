@@ -91,12 +91,18 @@ func NewStore(dir string, maxHistory int, offlineAfter time.Duration, maxBytes i
 		var f storeFile
 		if err := json.Unmarshal(b, &f); err == nil {
 			for id, n := range f.Nodes {
-				if n != nil {
-					if len(n.History) > s.maxHistory {
-						n.History = append([]Sample(nil), n.History[len(n.History)-s.maxHistory:]...)
-					}
-					s.nodes[id] = n
+				if n == nil {
+					continue
 				}
+				if len(n.Disks) > 0 {
+					// older files may still carry mount points; scrub them
+					s.dirty = true
+				}
+				normalizeDisk(&n.Report)
+				if len(n.History) > s.maxHistory {
+					n.History = append([]Sample(nil), n.History[len(n.History)-s.maxHistory:]...)
+				}
+				s.nodes[id] = n
 			}
 		} else {
 			log.Printf("[store] nodes.json is corrupt, starting empty: %v", err)
@@ -201,6 +207,7 @@ func (s *Store) Apply(rep protocol.Report, tokenID string) (*Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	normalizeDisk(&rep)
 	now := time.Now().UTC()
 	n, ok := s.nodes[rep.NodeID]
 	if ok && n.TokenID != "" && n.TokenID != tokenID {
@@ -218,7 +225,7 @@ func (s *Store) Apply(rep protocol.Report, tokenID string) (*Node, error) {
 		CPU:  rep.CPU.Usage,
 		Mem:  rep.Memory.Percent,
 		Swap: rep.Swap.Percent,
-		Disk: maxDiskPercent(rep.Disks),
+		Disk: rep.Disk.Percent,
 		Rx:   rep.Network.RxRate,
 		Tx:   rep.Network.TxRate,
 	})
@@ -371,12 +378,19 @@ func atomicWrite(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(name, path)
 }
 
-func maxDiskPercent(disks []protocol.Disk) float64 {
-	var max float64
-	for _, d := range disks {
-		if d.Percent > max {
-			max = d.Percent
+// normalizeDisk merges an agent's per-partition details into an aggregate and
+// drops the mount points: visitors only ever see total/used sums.
+func normalizeDisk(rep *protocol.Report) {
+	if rep.Disk.Total == 0 && len(rep.Disks) > 0 {
+		var total, used uint64
+		for _, d := range rep.Disks {
+			total += d.Total
+			used += d.Used
 		}
+		rep.Disk = protocol.DiskUsage{Total: total, Used: used, Count: len(rep.Disks)}
 	}
-	return max
+	if rep.Disk.Total > 0 && rep.Disk.Percent == 0 {
+		rep.Disk.Percent = float64(rep.Disk.Used) / float64(rep.Disk.Total) * 100
+	}
+	rep.Disks = nil
 }

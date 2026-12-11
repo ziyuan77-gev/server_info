@@ -39,12 +39,13 @@ type Report struct {
 	Uptime   uint64    `json:"uptime"`
 	AgentTS  time.Time `json:"agent_time"`
 
-	CPU     CPU     `json:"cpu"`
-	Memory  Memory  `json:"memory"`
-	Swap    Swap    `json:"swap"`
-	Disks   []Disk  `json:"disks"`
-	Network Network `json:"network"`
-	Load    *Load   `json:"load,omitempty"`
+	CPU     CPU       `json:"cpu"`
+	Memory  Memory    `json:"memory"`
+	Swap    Swap      `json:"swap"`
+	Disk    DiskUsage `json:"disk"`
+	Disks   []Disk    `json:"disks,omitempty"` // agent only; never stored or exposed
+	Network Network   `json:"network"`
+	Load    *Load     `json:"load,omitempty"`
 }
 
 // CPU holds processor utilisation, per-logical-core usage and static info.
@@ -81,6 +82,15 @@ type Disk struct {
 	Used    uint64  `json:"used"`
 	Free    uint64  `json:"free"`
 	Percent float64 `json:"percent"`
+}
+
+// DiskUsage is the aggregate of all mounted filesystems. Mount points and
+// device names are deliberately never persisted or exposed to visitors.
+type DiskUsage struct {
+	Total   uint64  `json:"total"`
+	Used    uint64  `json:"used"`
+	Percent float64 `json:"percent"`
+	Count   int     `json:"count,omitempty"`
 }
 
 // Network holds cumulative counters and per-second rates.

@@ -47,6 +47,7 @@ func sampleReport(node string) protocol.Report {
 		CPU:     protocol.CPU{Usage: 42.5, Cores: 8, Model: "Test CPU"},
 		Memory:  protocol.Memory{Total: 16 << 30, Used: 4 << 30, Available: 12 << 30, Percent: 25},
 		Swap:    protocol.Swap{Total: 2 << 30, Used: 512 << 20, Percent: 25},
+		Disk:    protocol.DiskUsage{Total: 100 << 30, Used: 60 << 30, Percent: 60, Count: 1},
 		Disks: []protocol.Disk{
 			{Mount: "/", Device: "/dev/sda1", FSType: "ext4", Total: 100 << 30, Used: 60 << 30, Free: 40 << 30, Percent: 60},
 		},
@@ -127,7 +128,7 @@ func TestReportFlow(t *testing.T) {
 	if n.ID != "web-1" || !n.Online {
 		t.Fatalf("unexpected node: %+v", n)
 	}
-	if n.CPU.Usage != 42.5 || n.Memory.Total != 16<<30 || len(n.Disks) != 1 || n.Load == nil {
+	if n.CPU.Usage != 42.5 || n.Memory.Total != 16<<30 || n.Disk.Total != 100<<30 || n.Load == nil {
 		t.Fatalf("metrics not stored correctly: %+v", n)
 	}
 	if len(n.History) != 1 {
@@ -365,6 +366,67 @@ func TestWebAssetsAndHealth(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if body["ok"] != true {
 		t.Fatalf("healthz body = %v", body)
+	}
+}
+
+func TestDiskDetailsAreNotPersistedOrExposed(t *testing.T) {
+	srv, ts := testServer(t)
+	_, tokenString, err := srv.Tokens().Create("disk-key", "disk-key")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rep := sampleReport("disk-node")
+	rep.Disks = []protocol.Disk{
+		{Mount: "/srv/secret-data", Device: "/dev/mapper/secret", FSType: "ext4", Total: 100 << 30, Used: 60 << 30, Free: 40 << 30, Percent: 60},
+		{Mount: "/mnt/backup", Device: "/dev/sdb1", FSType: "xfs", Total: 50 << 30, Used: 10 << 30, Free: 40 << 30, Percent: 20},
+	}
+	rep.Disk = protocol.DiskUsage{}
+	if code, body := doJSON(t, signedRequest(t, ts.URL, tokenString, rep)); code != http.StatusOK {
+		t.Fatalf("report failed: %d %v", code, body)
+	}
+
+	n, ok := srv.Store().Get("disk-node")
+	if !ok {
+		t.Fatal("node missing")
+	}
+	if len(n.Disks) != 0 {
+		t.Fatalf("mount points must not be stored, got %+v", n.Disks)
+	}
+	if n.Disk.Total != 150<<30 || n.Disk.Used != 70<<30 || n.Disk.Count != 2 {
+		t.Fatalf("aggregate = %+v", n.Disk)
+	}
+	if err := srv.Store().SaveNow(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(srv.cfg.DataDir, "nodes.json"))
+	if err != nil {
+		t.Fatalf("read store: %v", err)
+	}
+	for _, needle := range []string{"secret-data", "/dev/", "mount"} {
+		if strings.Contains(string(raw), needle) {
+			t.Fatalf("store file leaks %q", needle)
+		}
+	}
+
+	resp, err := http.Get(ts.URL + "/api/nodes/disk-node")
+	if err != nil {
+		t.Fatalf("GET node: %v", err)
+	}
+	defer resp.Body.Close()
+	payload, _ := io.ReadAll(resp.Body)
+	for _, needle := range []string{"secret-data", "/dev/", "mount"} {
+		if strings.Contains(string(payload), needle) {
+			t.Fatalf("public API leaks %q: %s", needle, payload)
+		}
+	}
+	var detail struct {
+		Node NodeView `json:"node"`
+	}
+	if err := json.Unmarshal(payload, &detail); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if detail.Node.Disk.Total != 150<<30 || detail.Node.Disk.Used != 70<<30 {
+		t.Fatalf("public disk = %+v", detail.Node.Disk)
 	}
 }
 

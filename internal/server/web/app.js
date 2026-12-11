@@ -53,6 +53,15 @@
     return `${fmtBytes(v)}/s`;
   }
 
+  function fmtPair(used, total) {
+    const a = fmtBytes(used);
+    const b = fmtBytes(total);
+    const partsA = a.split(' ');
+    const partsB = b.split(' ');
+    if (partsA[1] === partsB[1]) return `${partsA[0]} / ${b}`;
+    return `${a} / ${b}`;
+  }
+
   function fmtPct(v, digits = 1) {
     return `${clamp(v, 0, 100).toFixed(digits)}%`;
   }
@@ -216,7 +225,7 @@
       n.cpu.usage, (n.cpu.per_core || []).join(','),
       n.memory.used, n.memory.percent,
       n.swap.used, n.swap.percent,
-      (n.disks || []).map((d) => `${d.used}/${d.total}`).join(','),
+      (n.disk && n.disk.used) || 0, (n.disk && n.disk.total) || 0,
       n.network.rx_bytes, n.network.tx_bytes, n.network.rx_rate, n.network.tx_rate,
     ].join('|');
   }
@@ -423,8 +432,9 @@
     const hist = node.history || [];
     setRow(refs, 'cpu', node.cpu.usage, `${node.cpu.cores || '?'} 核`, hist);
     setRow(refs, 'mem', node.memory.percent, fmtBytes(node.memory.used), hist);
-    const worst = (node.disks || []).reduce((a, d) => (d.percent > a.percent ? d : a), { percent: 0, mount: '' });
-    setRow(refs, 'disk', worst.percent, worst.mount || '无数据', hist);
+    const disk = node.disk || { total: 0, used: 0, percent: 0 };
+    setRow(refs, 'disk', disk.percent,
+      disk.total ? fmtPair(disk.used, disk.total) : '无数据', hist);
     if (node.swap.total > 0) {
       setRow(refs, 'swap', node.swap.percent, fmtBytes(node.swap.used), hist);
     } else {
@@ -449,8 +459,8 @@
       cpuSum += n.cpu.usage || 0;
       stats.mem_used += n.memory.used || 0;
       stats.mem_total += n.memory.total || 0;
-      stats.disk_used += (n.disks || []).reduce((s, d) => s + d.used, 0);
-      stats.disk_total += (n.disks || []).reduce((s, d) => s + d.total, 0);
+      stats.disk_used += (n.disk && n.disk.used) || 0;
+      stats.disk_total += (n.disk && n.disk.total) || 0;
     }
     if (stats.online > 0) stats.cpu = cpuSum / stats.online;
     renderSummary(stats);
@@ -525,6 +535,7 @@
       $('dNetNow').textContent = '';
       $('dDiskNow').textContent = '';
       $('dDisks').innerHTML = '';
+      drawChart($('dDiskChart'), [], { max: 100, yFmt: (v) => `${Math.round(v)}%` });
       $('dMemStack').innerHTML = '';
       $('dMemLegend').innerHTML = '';
       $('dNetLegend').innerHTML = '';
@@ -600,19 +611,19 @@
       { color: '#a78bfa', fill: false, points: hist.map((h) => ({ t: h.t, v: h.tx })) },
     ], { ticks: 3, animate: chartAnim, yFmt: (v) => fmtRate(v) });
 
-    // ---- disks ----
-    const disks = node.disks || [];
-    const diskUsed = disks.reduce((s, d) => s + d.used, 0);
-    const diskTotal = disks.reduce((s, d) => s + d.total, 0);
-    $('dDiskNow').textContent = diskTotal ? `${fmtBytes(diskUsed)} / ${fmtBytes(diskTotal)}` : '—';
-    $('dDisks').innerHTML = disks.length ? disks.slice().sort((a, b) => b.percent - a.percent).map((d) => `
-      <div class="disk-row">
-        <div class="disk-top">
-          <span><span class="dn">${esc(d.mount)}</span><span class="ds">${esc(d.fstype || '')} ${esc(d.device || '')}</span></span>
-          <span class="dv">${fmtBytes(d.used)} / ${fmtBytes(d.total)} · ${fmtPct(d.percent)}</span>
-        </div>
-        <div class="bar disk ${level(d.percent)}"><i style="width:${clamp(d.percent, 0, 100)}%"></i></div>
-      </div>`).join('') : '<div class="no-data">没有分区数据</div>';
+    // ---- disk (aggregate only; mount points are never exposed) ----
+    const disk = node.disk || { total: 0, used: 0, percent: 0, count: 0 };
+    $('dDiskNow').textContent = disk.total ? `${fmtBytes(disk.used)} / ${fmtBytes(disk.total)}` : '—';
+    $('dDisks').innerHTML = disk.total ? `
+      <div class="disk-total">
+        <div class="disk-total-num">${fmtBytes(disk.used)}<small> / ${fmtBytes(disk.total)}</small></div>
+        <div class="bar disk ${level(disk.percent)}"><i style="width:${clamp(disk.percent, 0, 100)}%"></i></div>
+        <div class="disk-total-meta">使用率 ${fmtPct(disk.percent)}${disk.count ? ` · ${disk.count} 个分区合计` : ''}</div>
+      </div>` : '<div class="no-data">无磁盘数据</div>';
+    drawChart($('dDiskChart'), [{
+      color: '#f5b942', fill: true,
+      points: hist.map((h) => ({ t: h.t, v: h.disk })),
+    }], { max: 100, ticks: 3, animate: chartAnim, yFmt: (v) => `${Math.round(v)}%` });
 
     // ---- swap ----
     const swap = node.swap || {};
