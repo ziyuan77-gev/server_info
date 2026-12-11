@@ -57,7 +57,7 @@ CPU、内存、Swap、磁盘与网络，**访客可直接查看**，Agent 上报
 
 ```bash
 # 交互式（推荐）：选择 1 同时安装 / 2 仅客户端 / 3 仅服务端
-curl -fsSL https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.3/install.sh -o install.sh
+curl -fsSL https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.4/install.sh -o install.sh
 sudo bash install.sh
 
 # 非交互：同时安装，Agent 上报到本机
@@ -115,7 +115,7 @@ journalctl -u serverinfo-agent -f       # 实时日志
 
 ```powershell
 # 交互式菜单
-iwr https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.3/install.ps1 -OutFile install.ps1
+iwr https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.4/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 # 非交互
