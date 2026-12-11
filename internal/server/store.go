@@ -13,6 +13,19 @@ import (
 	"github.com/ziyuan77-gev/server_info/internal/protocol"
 )
 
+const (
+	// MaxHistoryBytesCeiling is the hard budget for stored history samples,
+	// including the temporary copy used by the atomic write (so the data
+	// directory never exceeds this value).
+	MaxHistoryBytesCeiling int64 = 128 << 20
+
+	// sampleCost is a conservative per-sample size estimate (JSON + slack).
+	sampleCost = 160
+)
+
+// ErrNodeOwned means the node id is already registered by another key.
+var ErrNodeOwned = errors.New("node id already registered by another agent key")
+
 // Sample is one compressed history point for the dashboard sparklines.
 type Sample struct {
 	TS   int64   `json:"t"`
@@ -40,6 +53,8 @@ type Store struct {
 	nodes        map[string]*Node
 	maxHistory   int
 	offlineAfter time.Duration
+	maxBytes     int64
+	samples      int
 	dirty        bool
 }
 
@@ -49,9 +64,16 @@ type storeFile struct {
 }
 
 // NewStore loads (or initialises) the node database inside dir.
-func NewStore(dir string, maxHistory int, offlineAfter time.Duration) (*Store, error) {
+// maxBytes caps the history storage (including the atomic temp copy).
+func NewStore(dir string, maxHistory int, offlineAfter time.Duration, maxBytes int64) (*Store, error) {
 	if maxHistory <= 0 {
-		maxHistory = 180
+		maxHistory = 240
+	}
+	if maxHistory > 10000 {
+		maxHistory = 10000
+	}
+	if maxBytes <= 0 || maxBytes > MaxHistoryBytesCeiling {
+		maxBytes = MaxHistoryBytesCeiling
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -61,26 +83,118 @@ func NewStore(dir string, maxHistory int, offlineAfter time.Duration) (*Store, e
 		nodes:        map[string]*Node{},
 		maxHistory:   maxHistory,
 		offlineAfter: offlineAfter,
+		maxBytes:     maxBytes,
 	}
-	if b, err := os.ReadFile(s.path); err == nil {
+	b, err := os.ReadFile(s.path)
+	switch {
+	case err == nil:
 		var f storeFile
 		if err := json.Unmarshal(b, &f); err == nil {
 			for id, n := range f.Nodes {
 				if n != nil {
+					if len(n.History) > s.maxHistory {
+						n.History = append([]Sample(nil), n.History[len(n.History)-s.maxHistory:]...)
+					}
 					s.nodes[id] = n
 				}
 			}
 		} else {
 			log.Printf("[store] nodes.json is corrupt, starting empty: %v", err)
 		}
-	} else if !os.IsNotExist(err) {
+		s.recountLocked()
+		if int64(len(b)) > s.fileLimit() {
+			log.Printf("[store] nodes.json is %d bytes, over the %d byte budget; trimming history",
+				len(b), s.fileLimit())
+			s.trimHistoriesLocked(0.5)
+			s.dirty = true
+		}
+	case !os.IsNotExist(err):
 		return nil, err
+	}
+	if s.dirty {
+		s.dirty = false
+		if err := s.saveLocked(); err != nil {
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
-// ErrNodeOwned means the node id is already registered by another key.
-var ErrNodeOwned = errors.New("node id already registered by another agent key")
+// fileLimit is the maximum serialized size of nodes.json. It is half of the
+// configured budget because an atomic write briefly holds the old file and the
+// temporary copy at the same time.
+func (s *Store) fileLimit() int64 {
+	limit := s.maxBytes / 2
+	if limit < 1024 {
+		limit = 1024
+	}
+	return limit
+}
+
+// maxSamples is the global sample budget derived from the byte budget.
+func (s *Store) maxSamples() int {
+	n := int(s.fileLimit() / sampleCost)
+	if n < 64 {
+		n = 64
+	}
+	return n
+}
+
+func (s *Store) recountLocked() {
+	total := 0
+	for _, n := range s.nodes {
+		total += len(n.History)
+	}
+	s.samples = total
+}
+
+// trimHistoriesLocked keeps a fraction of each node's history.
+func (s *Store) trimHistoriesLocked(ratio float64) {
+	for _, n := range s.nodes {
+		length := len(n.History)
+		if length == 0 {
+			continue
+		}
+		keep := int(float64(length) * ratio)
+		if keep >= length {
+			keep = length - 1
+		}
+		if keep <= 0 {
+			n.History = nil
+			continue
+		}
+		n.History = append([]Sample(nil), n.History[length-keep:]...)
+	}
+	s.recountLocked()
+}
+
+// dropOldestLocked removes the single oldest sample across all nodes.
+func (s *Store) dropOldestLocked() bool {
+	var oldest *Node
+	for _, n := range s.nodes {
+		if len(n.History) == 0 {
+			continue
+		}
+		if oldest == nil || n.History[0].TS < oldest.History[0].TS {
+			oldest = n
+		}
+	}
+	if oldest == nil {
+		return false
+	}
+	oldest.History = oldest.History[1:]
+	s.samples--
+	return true
+}
+
+func (s *Store) enforceBudgetLocked() {
+	limit := s.maxSamples()
+	for s.samples > limit {
+		if !s.dropOldestLocked() {
+			return
+		}
+	}
+}
 
 // Apply merges a fresh report and returns the stored node.
 func (s *Store) Apply(rep protocol.Report, tokenID string) (*Node, error) {
@@ -108,9 +222,13 @@ func (s *Store) Apply(rep protocol.Report, tokenID string) (*Node, error) {
 		Rx:   rep.Network.RxRate,
 		Tx:   rep.Network.TxRate,
 	})
+	s.samples++
 	if len(n.History) > s.maxHistory {
-		n.History = append([]Sample(nil), n.History[len(n.History)-s.maxHistory:]...)
+		drop := len(n.History) - s.maxHistory
+		n.History = append([]Sample(nil), n.History[drop:]...)
+		s.samples -= drop
 	}
+	s.enforceBudgetLocked()
 	s.dirty = true
 	return n, nil
 }
@@ -119,9 +237,11 @@ func (s *Store) Apply(rep protocol.Report, tokenID string) (*Node, error) {
 func (s *Store) Delete(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.nodes[id]; !ok {
+	n, ok := s.nodes[id]
+	if !ok {
 		return false
 	}
+	s.samples -= len(n.History)
 	delete(s.nodes, id)
 	s.dirty = true
 	return true
@@ -169,19 +289,50 @@ func (s *Store) IsOnline(n *Node) bool {
 	return time.Since(n.LastSeen) < s.offlineAfter
 }
 
+// HistoryStats returns the current sample count and the configured budget.
+func (s *Store) HistoryStats() (samples int, limitBytes int64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.samples, s.maxBytes
+}
+
 // Save writes the node file if the store changed.
 func (s *Store) Save() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.dirty {
-		s.mu.Unlock()
 		return nil
 	}
+	if err := s.saveLocked(); err != nil {
+		return err
+	}
 	s.dirty = false
-	f := storeFile{Version: 1, Nodes: s.nodes}
-	b, err := json.MarshalIndent(f, "", "  ")
-	s.mu.Unlock()
+	return nil
+}
+
+// saveLocked serializes and prunes history until the file fits the budget.
+func (s *Store) saveLocked() error {
+	limit := s.fileLimit()
+	marshal := func() ([]byte, error) {
+		return json.MarshalIndent(storeFile{Version: 1, Nodes: s.nodes}, "", "  ")
+	}
+	b, err := marshal()
 	if err != nil {
 		return err
+	}
+	for i := 0; len(b) > int(limit) && i < 8; i++ {
+		log.Printf("[store] nodes.json %d bytes over budget %d, halving history", len(b), limit)
+		s.trimHistoriesLocked(0.5)
+		if b, err = marshal(); err != nil {
+			return err
+		}
+	}
+	if len(b) > int(limit) {
+		log.Printf("[store] still over budget, dropping all history")
+		s.trimHistoriesLocked(0)
+		if b, err = marshal(); err != nil {
+			return err
+		}
 	}
 	return atomicWrite(s.path, b, 0o644)
 }

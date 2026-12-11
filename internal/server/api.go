@@ -113,7 +113,7 @@ func downsample(in []Sample, maxPoints int) []Sample {
 }
 
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.snapshot(true, 60))
+	writeJSON(w, http.StatusOK, s.snapshot(true, 80))
 }
 
 func (s *Server) handleNode(w http.ResponseWriter, r *http.Request) {
@@ -140,62 +140,19 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMeta(w http.ResponseWriter, r *http.Request) {
+	samples, limit := s.store.HistoryStats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"version":       protocol.Version,
-		"server_time":   time.Now().Unix(),
-		"interval":      s.cfg.Interval,
-		"offline_after": int(s.cfg.OfflineAfter.Seconds()),
-		"nodes":         len(s.store.List()),
-		"admin_enabled": s.cfg.AdminToken != "",
-		"public_url":    s.PublicURL(r),
+		"history_samples":  samples,
+		"history_limit_mb": limit >> 20,
+		"ok":               true,
+		"version":          protocol.Version,
+		"server_time":      time.Now().Unix(),
+		"interval":         s.cfg.Interval,
+		"offline_after":    int(s.cfg.OfflineAfter.Seconds()),
+		"nodes":            len(s.store.List()),
+		"admin_enabled":    s.cfg.AdminToken != "",
+		"public_url":       s.PublicURL(r),
 	})
-}
-
-func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-transform")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-
-	ch := s.hub.Subscribe()
-	defer s.hub.Unsubscribe(ch)
-
-	if b, err := json.Marshal(s.snapshot(true, 60)); err == nil {
-		if _, err := w.Write([]byte("event: snapshot\ndata: " + string(b) + "\n\n")); err != nil {
-			return
-		}
-		flusher.Flush()
-	}
-
-	heartbeat := time.NewTicker(20 * time.Second)
-	defer heartbeat.Stop()
-	ctx := r.Context()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case b, ok := <-ch:
-			if !ok {
-				return
-			}
-			if _, err := w.Write([]byte("event: snapshot\ndata: " + string(b) + "\n\n")); err != nil {
-				return
-			}
-			flusher.Flush()
-		case <-heartbeat.C:
-			if _, err := w.Write([]byte(": ping\n\n")); err != nil {
-				return
-			}
-			flusher.Flush()
-		}
-	}
 }
 
 func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {

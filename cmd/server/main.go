@@ -56,7 +56,8 @@ Run flags:
   -dist string            directory served at /download (default "./dist")
   -admin-token string     admin API token (env SERVERINFO_ADMIN_TOKEN)
   -offline-after duration mark nodes offline after this silence (default 90s)
-  -history int            history samples kept per node (default 180)
+  -history int            history samples kept per node (default 240)
+  -history-max-mb int     history storage budget in MB (default 128, hard max 128)
   -interval int           seconds expected between agent pushes (default 15)
   -public-url string      public base URL used in install snippets
   -tls-cert / -tls-key    serve HTTPS with the given certificate pair
@@ -78,26 +79,36 @@ func runServer(args []string) {
 	distDir := fs.String("dist", envStr("SERVERINFO_DIST", "./dist"), "download directory")
 	adminToken := fs.String("admin-token", envStr("SERVERINFO_ADMIN_TOKEN", ""), "admin API token")
 	offline := fs.Duration("offline-after", envDuration("SERVERINFO_OFFLINE_AFTER", 90*time.Second), "offline threshold")
-	history := fs.Int("history", envInt("SERVERINFO_HISTORY", 180), "history samples per node")
-	interval := fs.Int("interval", envInt("SERVERINFO_INTERVAL", 15), "agent push interval hint (seconds)")
+	history := fs.Int("history", envInt("SERVERINFO_HISTORY", 240), "history samples per node")
+	historyMB := fs.Int("history-max-mb", envInt("SERVERINFO_HISTORY_MAX_MB", 128), "history storage budget in MB (hard max 128)")
+	interval := fs.Int("interval", envInt("SERVERINFO_INTERVAL", 5), "agent push interval hint (seconds)")
 	publicURL := fs.String("public-url", envStr("SERVERINFO_PUBLIC_URL", ""), "public base url")
 	tlsCert := fs.String("tls-cert", envStr("SERVERINFO_TLS_CERT", ""), "TLS certificate file")
 	tlsKey := fs.String("tls-key", envStr("SERVERINFO_TLS_KEY", ""), "TLS key file")
 	verbose := fs.Bool("v", false, "verbose logging")
 	_ = fs.Parse(args)
 
+	maxHistoryBytes := int64(*historyMB) << 20
+	if maxHistoryBytes > server.MaxHistoryBytesCeiling {
+		log.Printf("[server] -history-max-mb is capped at 128")
+		maxHistoryBytes = server.MaxHistoryBytesCeiling
+	}
+	if maxHistoryBytes < 8<<20 {
+		maxHistoryBytes = 8 << 20
+	}
 	srv, err := server.New(server.Config{
-		Listen:       *listen,
-		DataDir:      *dataDir,
-		DownloadDir:  *distDir,
-		AdminToken:   *adminToken,
-		OfflineAfter: *offline,
-		MaxHistory:   *history,
-		Interval:     *interval,
-		PublicURL:    *publicURL,
-		TLSCert:      *tlsCert,
-		TLSKey:       *tlsKey,
-		Verbose:      *verbose,
+		Listen:          *listen,
+		DataDir:         *dataDir,
+		DownloadDir:     *distDir,
+		AdminToken:      *adminToken,
+		OfflineAfter:    *offline,
+		MaxHistory:      *history,
+		MaxHistoryBytes: maxHistoryBytes,
+		Interval:        *interval,
+		PublicURL:       *publicURL,
+		TLSCert:         *tlsCert,
+		TLSKey:          *tlsKey,
+		Verbose:         *verbose,
 	})
 	if err != nil {
 		log.Fatalf("[server] init failed: %v", err)

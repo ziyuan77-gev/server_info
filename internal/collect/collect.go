@@ -12,7 +12,13 @@ import (
 	"github.com/ziyuan77-gev/server_info/internal/protocol"
 )
 
-type cpuTimes struct{ idle, total uint64 }
+type cpuCore struct{ idle, total uint64 }
+
+type cpuTimes struct {
+	idle  uint64
+	total uint64
+	cores []cpuCore
+}
 
 type netCounters struct{ rx, tx uint64 }
 
@@ -56,6 +62,21 @@ func (c *Collector) Collect() protocol.Report {
 		if c.prevCPU.total > 0 && cur.total > c.prevCPU.total {
 			busy := (cur.total - c.prevCPU.total) - (cur.idle - c.prevCPU.idle)
 			rep.CPU.Usage = clampPct(float64(busy) / float64(cur.total-c.prevCPU.total) * 100)
+		}
+		// per logical processor deltas (Task Manager style view)
+		if len(cur.cores) > 0 && len(cur.cores) == len(c.prevCPU.cores) {
+			per := make([]float64, len(cur.cores))
+			for i := range cur.cores {
+				dt := cur.cores[i].total - c.prevCPU.cores[i].total
+				di := cur.cores[i].idle - c.prevCPU.cores[i].idle
+				if dt > 0 && dt >= di {
+					per[i] = clampPct(float64(dt-di) / float64(dt) * 100)
+				}
+			}
+			rep.CPU.PerCore = per
+			if rep.CPU.Cores == 0 {
+				rep.CPU.Cores = len(per)
+			}
 		}
 		c.prevCPU = cur
 	}

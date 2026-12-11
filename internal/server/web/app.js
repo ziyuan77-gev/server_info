@@ -1,55 +1,68 @@
-/* ServerInfo dashboard · vanilla JS, no build step, no external assets */
+/* ServerInfo dashboard — vanilla JS, WebSocket live data, canvas charts */
 (() => {
   'use strict';
 
   const $ = (id) => document.getElementById(id);
-  const grid = $('nodes');
+  const REDUCED = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
   const state = {
     nodes: [],
     byId: new Map(),
-    meta: null,
+    version: '',
+    interval: 15,
     lastUpdate: 0,
-    online: false,
+    route: { name: 'overview', id: null },
+    detailHist: [],
+    ws: null,
+    wsOpen: false,
+    retries: 0,
+    reconnectTimer: null,
+    pollTimer: null,
     adminToken: sessionStorage.getItem('si.admin') || '',
     adminEnabled: false,
-    detailId: null,
     snips: null,
     snipTab: 'bash',
+    cards: new Map(),
+    coreTiles: [],
+    animateCharts: false,
+    cardSig: new Map(),
+    detailSig: null,
+    lastSnapshot: null,
+    lastFullFetch: 0,
   };
-  const cards = new Map();
 
-  /* ---------------- formatting ---------------- */
+  /* ------------------------------------------------------------------ */
+  /* formatting                                                          */
+  /* ------------------------------------------------------------------ */
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, Number(v) || 0));
 
-  function bytes(n) {
+  function fmtBytes(n) {
     n = Number(n) || 0;
-    if (n < 1024) return `${n} B`;
+    if (n < 1024) return `${Math.round(n)} B`;
     const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
     let i = -1;
     let v = n;
     do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
-    return `${v >= 100 ? v.toFixed(0) : v.toFixed(v >= 10 ? 1 : 2)} ${units[i]}`;
+    const digits = v >= 100 ? 0 : v >= 10 ? 1 : 2;
+    return `${v.toFixed(digits)} ${units[i]}`;
   }
 
-  function rate(n) {
+  function fmtRate(n) {
     const v = Number(n) || 0;
     if (v < 1) return '0 B/s';
     if (v < 1024) return `${Math.round(v)} B/s`;
-    return `${bytes(v)}/s`;
+    return `${fmtBytes(v)}/s`;
   }
 
-  function pct(v) {
-    return `${clamp(v, 0, 100).toFixed(1)}%`;
+  function fmtPct(v, digits = 1) {
+    return `${clamp(v, 0, 100).toFixed(digits)}%`;
   }
 
-  function level(v) {
-    if (v >= 90) return 'crit';
-    if (v >= 75) return 'warn';
-    return '';
+  function fmtPctShort(v) {
+    return `${Math.round(clamp(v, 0, 100))}%`;
   }
 
-  function duration(sec) {
-    sec = Math.max(0, Math.floor(sec));
+  function fmtUptime(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
     const d = Math.floor(sec / 86400);
     const h = Math.floor((sec % 86400) / 3600);
     const m = Math.floor((sec % 3600) / 60);
@@ -59,14 +72,25 @@
     return `${sec} 秒`;
   }
 
-  function ago(unixSec) {
-    if (!unixSec) return '—';
-    const diff = Math.max(0, Date.now() / 1000 - unixSec);
+  function ago(unix) {
+    if (!unix) return '—';
+    const diff = Math.max(0, Date.now() / 1000 - unix);
     if (diff < 2) return '刚刚';
     if (diff < 60) return `${Math.floor(diff)} 秒前`;
     if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
     if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
     return `${Math.floor(diff / 86400)} 天前`;
+  }
+
+  function clock(unix) {
+    const d = new Date((unix || Date.now() / 1000) * 1000);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+
+  function level(v) {
+    if (v >= 90) return 'crit';
+    if (v >= 75) return 'warn';
+    return '';
   }
 
   function esc(s) {
@@ -75,42 +99,19 @@
     }[c]));
   }
 
-  function shortModel(s) {
+  const shortHost = (name) => {
+    const v = String(name || '');
+    return v.includes('.') ? v.split('.')[0] : v;
+  };
+
+  const shortModel = (s) => {
     s = String(s || '').replace(/\(R\)|\(TM\)|CPU|Processor/gi, '').replace(/\s+/g, ' ').trim();
-    return s.length > 26 ? `${s.slice(0, 26)}…` : s;
-  }
+    return s.length > 28 ? `${s.slice(0, 28)}…` : s;
+  };
 
-  function sparkPaths(history, key, height = 30) {
-    const values = (history || []).map((h) => clamp(h[key], 0, 100));
-    if (values.length < 2) return { line: '', area: '' };
-    const n = values.length;
-    const pts = values.map((v, i) => [
-      (i / (n - 1)) * 100,
-      height - 1 - (v / 100) * (height - 2),
-    ]);
-    let line = '';
-    for (let i = 0; i < pts.length; i++) {
-      line += `${i ? 'L' : 'M'}${pts[i][0].toFixed(2)} ${pts[i][1].toFixed(2)}`;
-    }
-    return { line, area: `${line} L100 ${height} L0 ${height} Z` };
-  }
-
-  /* ---------------- toast ---------------- */
-  let toastTimer = null;
-  function toast(message, isError = false) {
-    const node = $('toast');
-    node.textContent = message;
-    node.classList.toggle('error', !!isError);
-    node.hidden = false;
-    requestAnimationFrame(() => node.classList.add('show'));
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      node.classList.remove('show');
-      setTimeout(() => { node.hidden = true; }, 260);
-    }, 2600);
-  }
-
-  /* ---------------- api ---------------- */
+  /* ------------------------------------------------------------------ */
+  /* API + connection                                                    */
+  /* ------------------------------------------------------------------ */
   async function api(path, opts = {}) {
     const headers = Object.assign({ Accept: 'application/json' }, opts.headers || {});
     if (state.adminToken && path.startsWith('/api/admin')) {
@@ -133,358 +134,716 @@
     return data;
   }
 
-  /* ---------------- live connection ---------------- */
-  function setLive(online, label) {
-    state.online = online;
-    const badge = $('live');
-    badge.dataset.state = online ? 'online' : 'offline';
-    $('liveText').textContent = label || (online ? '实时' : '已断开');
+  function setConn(mode, text) {
+    const badge = $('conn');
+    badge.dataset.state = mode;
+    $('connText').textContent = text || (mode === 'online' ? '实时' : mode === 'offline' ? '已断开' : '连接中');
   }
 
-  let fallbackTimer = null;
-  let pollTimer = null;
-
   function connect() {
-    if (!('EventSource' in window)) {
-      startPolling();
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) {
+      try { state.ws.close(); } catch (_) { /* ignore */ }
+      state.ws = null;
+    }
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    let ws;
+    try {
+      ws = new WebSocket(`${scheme}://${location.host}/api/ws`);
+    } catch (_) {
+      scheduleReconnect();
       return;
     }
-    const es = new EventSource('/api/stream');
-    let gotData = false;
+    state.ws = ws;
 
-    es.addEventListener('snapshot', (ev) => {
-      gotData = true;
+    ws.onopen = () => {
+      state.wsOpen = true;
+      state.retries = 0;
       stopPolling();
-      clearTimeout(fallbackTimer);
-      setLive(true, '实时');
-      try { render(JSON.parse(ev.data)); } catch (_) { /* ignore */ }
-    });
-    es.addEventListener('open', () => setLive(true, '实时'));
-    es.addEventListener('error', () => {
-      if (!gotData) setLive(false, '重连中');
-      if (!pollTimer) {
-        fallbackTimer = setTimeout(() => {
-          if (!state.online) startPolling();
-        }, 6000);
-      }
-    });
+      setConn('online', '实时');
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data && Array.isArray(data.nodes)) applySnapshot(data);
+      } catch (_) { /* ignore malformed frame */ }
+    };
+    ws.onclose = () => {
+      state.wsOpen = false;
+      setConn('offline', '重连中');
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      try { ws.close(); } catch (_) { /* ignore */ }
+    };
+  }
+
+  function scheduleReconnect() {
+    startPolling(); // keep data flowing while the socket is down
+    clearTimeout(state.reconnectTimer);
+    const delay = Math.min(15000, 800 * Math.pow(1.7, state.retries++));
+    state.reconnectTimer = setTimeout(connect, delay + Math.random() * 400);
   }
 
   function startPolling() {
-    if (pollTimer) return;
+    if (state.pollTimer) return;
     const pull = async () => {
       try {
-        const data = await api('/api/nodes');
-        render(data);
-        setLive(state.nodes.some((n) => n.online), '轮询');
-      } catch (e) {
-        setLive(false, '已断开');
+        applySnapshot(await api('/api/nodes'));
+        if (!state.wsOpen) setConn('connecting', '轮询');
+      } catch (_) {
+        if (!state.wsOpen) setConn('offline', '已断开');
       }
     };
     pull();
-    pollTimer = setInterval(pull, 5000);
+    state.pollTimer = setInterval(pull, 5000);
   }
 
   function stopPolling() {
-    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
   }
 
-  /* ---------------- summary ---------------- */
-  function statTile(label, value, note, accent) {
-    return `<div class="stat" style="--accent:${accent}">
-      <div class="stat-label">${label}</div>
-      <div class="stat-value">${value}</div>
-      <div class="stat-note">${note}</div>
-    </div>`;
+  /* ------------------------------------------------------------------ */
+  /* snapshot handling + routing                                         */
+  /* ------------------------------------------------------------------ */
+  function nodeSig(n) {
+    const h = n.history && n.history.length ? n.history[n.history.length - 1].t : 0;
+    return [
+      n.online, n.last_seen, h, n.uptime,
+      n.cpu.usage, (n.cpu.per_core || []).join(','),
+      n.memory.used, n.memory.percent,
+      n.swap.used, n.swap.percent,
+      (n.disks || []).map((d) => `${d.used}/${d.total}`).join(','),
+      n.network.rx_bytes, n.network.tx_bytes, n.network.rx_rate, n.network.tx_rate,
+    ].join('|');
+  }
+
+  function applySnapshot(data) {
+    state.lastSnapshot = data;
+    state.nodes = data.nodes;
+    state.byId = new Map(data.nodes.map((n) => [n.id, n]));
+    state.lastUpdate = Date.now();
+    state.version = data.version || state.version;
+    state.interval = data.interval || state.interval;
+    $('ver').textContent = state.version || '—';
+
+    if (document.hidden) return;
+    if (state.route.name === 'node') renderDetail();
+    else renderOverview();
+  }
+
+  function parseHash() {
+    const m = location.hash.match(/^#\/node\/(.+)$/);
+    if (m) return { name: 'node', id: decodeURIComponent(m[1]) };
+    return { name: 'overview', id: null };
+  }
+
+  function applyRoute() {
+    const route = parseHash();
+    const changed = route.name !== state.route.name || route.id !== state.route.id;
+    state.route = route;
+    const isDetail = route.name === 'node';
+    $('viewOverview').hidden = isDetail;
+    $('viewDetail').hidden = !isDetail;
+    document.body.scrollTop = 0;
+    window.scrollTo(0, 0);
+
+    const view = isDetail ? $('viewDetail') : $('viewOverview');
+    if (!REDUCED) {
+      view.classList.remove('view-anim');
+      void view.offsetWidth;
+      view.classList.add('view-anim');
+    }
+
+    if (isDetail) {
+      state.detailSig = null;
+      const grid = $('detailGrid');
+      if (grid && !REDUCED) {
+        grid.classList.remove('play');
+        void grid.offsetWidth;
+        grid.classList.add('play');
+      }
+      state.animateCharts = true;
+      const node = state.byId.get(route.id);
+      state.detailHist = node ? (node.history || []).slice() : [];
+      state.coreTiles = [];
+      state.lastFullFetch = 0;
+      $('dCores').innerHTML = '';
+      renderDetail();
+      if (changed) loadFullHistory(route.id);
+    } else {
+      renderOverview();
+    }
+  }
+
+  async function loadFullHistory(id) {
+    state.lastFullFetch = Date.now();
+    try {
+      const res = await api(`/api/nodes/${encodeURIComponent(id)}`);
+      if (state.route.name !== 'node' || state.route.id !== id) return;
+      if (res && res.node && Array.isArray(res.node.history)) {
+        state.detailHist = res.node.history.slice();
+        state.detailSig = null; // history changed but live metrics may not have
+        renderDetail();
+      }
+    } catch (_) { /* keep the downsample from the socket */ }
+  }
+
+  function openNode(id) {
+    if (state.route.name === 'node' && state.route.id === id) return;
+    location.hash = `#/node/${encodeURIComponent(id)}`;
+  }
+
+  function goHome() {
+    if (location.hash) location.hash = '#/';
+    else applyRoute();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* overview                                                            */
+  /* ------------------------------------------------------------------ */
+  function summaryTile(label, value, unit) {
+    return `<div class="sum"><span class="k">${label}</span><span class="v">${value}</span><span class="u">${unit || ''}</span></div>`;
   }
 
   function renderSummary(stats) {
-    const avg = stats.cpu || 0;
+    const avg = Number(stats.cpu) || 0;
     $('summary').innerHTML = [
-      statTile('节点', `${stats.online}<small>/ ${stats.total}</small>`, stats.total ? '在线 / 总数' : '尚未接入节点', 'var(--ok)'),
-      statTile('平均 CPU', `${avg.toFixed(1)}<small>%</small>`, `依据 ${stats.online} 台在线节点`, 'var(--cpu)'),
-      statTile('内存', bytes(stats.mem_used), `共 ${bytes(stats.mem_total)}`, 'var(--mem)'),
-      statTile('磁盘', bytes(stats.disk_used), `共 ${bytes(stats.disk_total)}`, 'var(--disk)'),
+      summaryTile('节点', `${stats.online}<small>/${stats.total}</small>`, '在线 / 总数'),
+      summaryTile('平均 CPU', `${avg.toFixed(1)}<small>%</small>`, `基于 ${stats.online} 台`),
+      summaryTile('内存', fmtBytes(stats.mem_used), `共 ${fmtBytes(stats.mem_total)}`),
+      summaryTile('磁盘', fmtBytes(stats.disk_used), `共 ${fmtBytes(stats.disk_total)}`),
     ].join('');
   }
 
-  /* ---------------- cards ---------------- */
-  function metricBlock(title, key) {
-    return `<div class="metric" data-k="${key}">
-      <div class="metric-top"><span class="metric-name">${title}</span><span class="metric-value">—</span></div>
-      <div class="bar"><i></i></div>
-      <svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true">
-        <path class="area"></path><path class="line"></path>
-      </svg>
-    </div>`;
-  }
-
-  const ACCENTS = { cpu: 'var(--cpu)', mem: 'var(--mem)', swap: 'var(--swap)', disk: 'var(--disk)' };
-
-  function createCard(node) {
+  function createCard(node, index) {
     const el = document.createElement('article');
-    el.className = 'card';
-    el.dataset.id = node.id;
+    el.className = 'node-card';
+    el.style.setProperty('--i', String(index || 0));
     el.innerHTML = `
-      <span class="card-glow"></span>
-      <header class="card-head">
-        <div class="host"><span class="status-dot"></span><h3 class="hostname">—</h3></div>
-        <span class="pill os">—</span>
+      <header class="nc-head">
+        <span class="dot"></span>
+        <h3 class="nc-host">—</h3>
+        <span class="nc-os">—</span>
       </header>
-      <div class="meta">
-        <span class="meta-item uptime"></span>
-        <span class="meta-item cores"></span>
-        <span class="meta-item seen"></span>
+      <div class="nc-meta"></div>
+      <div class="nc-rows">
+        ${['CPU', '内存', '磁盘', 'Swap'].map((label, i) => `
+          <div class="mrow" data-m="${['cpu', 'mem', 'disk', 'swap'][i]}">
+            <span class="mlabel">${label}</span>
+            <div class="bar"><i></i></div>
+            <canvas class="spark" width="58" height="18"></canvas>
+            <span class="mval"><b>—</b><span></span></span>
+          </div>`).join('')}
       </div>
-      <div class="metrics">
-        ${metricBlock('CPU', 'cpu')}
-        ${metricBlock('内存', 'mem')}
-        ${metricBlock('Swap', 'swap')}
-        ${metricBlock('磁盘', 'disk')}
-      </div>
-      <div class="disks"></div>
-      <footer class="card-foot">
-        <div class="foot-metrics"><span class="load"></span><span class="net"></span></div>
-        <button class="link-btn" type="button">详情 →</button>
+      <footer class="nc-foot">
+        <span class="up"></span>
+        <span class="net"></span>
+        <span class="go">详情 →</span>
       </footer>`;
-
     const refs = {
       el,
-      hostname: el.querySelector('.hostname'),
-      os: el.querySelector('.pill.os'),
-      uptime: el.querySelector('.uptime'),
-      cores: el.querySelector('.cores'),
-      seen: el.querySelector('.seen'),
-      disks: el.querySelector('.disks'),
-      load: el.querySelector('.load'),
-      net: el.querySelector('.net'),
-      metrics: {},
+      host: el.querySelector('.nc-host'),
+      os: el.querySelector('.nc-os'),
+      meta: el.querySelector('.nc-meta'),
+      up: el.querySelector('.nc-foot .up'),
+      net: el.querySelector('.nc-foot .net'),
+      rows: {},
     };
-    for (const key of ['cpu', 'mem', 'swap', 'disk']) {
-      const m = el.querySelector(`.metric[data-k="${key}"]`);
-      m.style.setProperty('--accent', ACCENTS[key]);
-      refs.metrics[key] = {
-        value: m.querySelector('.metric-value'),
-        bar: m.querySelector('.bar'),
-        fill: m.querySelector('.bar i'),
-        spark: m.querySelector('.spark'),
-        line: m.querySelector('.spark .line'),
-        area: m.querySelector('.spark .area'),
+    for (const key of ['cpu', 'mem', 'disk', 'swap']) {
+      const row = el.querySelector(`.mrow[data-m="${key}"]`);
+      refs.rows[key] = {
+        bar: row.querySelector('.bar'),
+        fill: row.querySelector('.bar i'),
+        spark: row.querySelector('.spark'),
+        val: row.querySelector('.mval'),
       };
     }
-    el.addEventListener('click', (ev) => {
-      if (ev.target.closest('button')) return;
-      openDetail(node.id);
-    });
+    el.addEventListener('click', () => openNode(node.id));
     return refs;
   }
 
-  function setMetric(ref, percent, html, history, key) {
+  function setRow(refs, key, percent, main, sub, hist, active = true) {
+    const r = refs.rows[key];
     const p = clamp(percent, 0, 100);
-    ref.value.innerHTML = html;
-    ref.fill.style.width = `${p}%`;
-    ref.bar.className = `bar ${level(p)}`.trim();
-    const { line, area } = sparkPaths(history, key);
-    ref.line.setAttribute('d', line);
-    ref.area.setAttribute('d', area);
+    r.fill.style.width = `${active ? p : 0}%`;
+    r.bar.className = `bar ${key} ${level(p)}`.trim();
+    if (!active) r.bar.classList.add('idle');
+    const changed = r.val.dataset.main !== main;
+    r.val.innerHTML = `<b>${esc(main)}</b><span>${esc(sub || '')}</span>`;
+    r.val.dataset.main = main;
+    if (changed && !REDUCED) {
+      const b = r.val.querySelector('b');
+      if (b) b.classList.add('bump');
+    }
+    r.val.classList.toggle('idle', !active);
+    drawSpark(r.spark, (hist || []).map((h) => h[key]), key === 'mem' ? '#2dd4bf'
+      : key === 'disk' ? '#f5b942' : key === 'swap' ? '#f87171' : '#5b8cff');
   }
 
   function updateCard(refs, node) {
     refs.el.classList.toggle('offline', !node.online);
-    refs.el.dataset.id = node.id;
-    refs.el.dataset.lastSeen = node.last_seen;
-
-    refs.hostname.textContent = node.hostname || node.id;
-    refs.hostname.title = `${node.hostname || node.id} · ${node.id}`;
-    const osLabel = [node.os_name || node.os, node.arch].filter(Boolean).join(' · ');
-    refs.os.textContent = osLabel || '—';
+    refs.host.textContent = shortHost(node.hostname || node.id);
+    refs.host.title = `${node.hostname || node.id} · ${node.id}`;
+    refs.os.textContent = node.os_name || node.os || 'unknown';
     refs.os.title = [node.os_name, node.kernel, node.arch].filter(Boolean).join(' · ');
 
-    refs.uptime.innerHTML = `<b>运行</b> ${duration(node.uptime)}`;
-    refs.cores.innerHTML = `<b>${node.cpu.cores || '?'} 核</b>${shortModel(node.cpu.model) ? ` · ${esc(shortModel(node.cpu.model))}` : ''}`;
-    refs.seen.textContent = node.online ? '刚刚更新' : `离线 · ${ago(node.last_seen)}`;
+    const meta = [`运行 ${fmtUptime(node.uptime)}`, `${node.cpu.cores || '?'} 核`];
+    if (shortModel(node.cpu.model)) meta.push(shortModel(node.cpu.model));
+    if (node.load) meta.push(`load ${node.load.one.toFixed(2)}`);
+    refs.meta.innerHTML = meta.map((m) => `<span>${esc(m)}</span>`).join('');
+    refs.up.textContent = node.online ? '在线' : `离线 · ${ago(node.last_seen)}`;
+    refs.up.style.color = node.online ? '#7dd3a7' : '#fca5a5';
+    refs.net.innerHTML = `<span>↓ ${fmtRate(node.network.rx_rate)}</span>&nbsp; <span>↑ ${fmtRate(node.network.tx_rate)}</span>`;
 
     const hist = node.history || [];
-    setMetric(refs.metrics.cpu, node.cpu.usage, `<b>${pct(node.cpu.usage)}</b>`, hist, 'cpu');
-    setMetric(refs.metrics.mem, node.memory.percent,
-      `<b>${pct(node.memory.percent)}</b> · ${bytes(node.memory.used)} / ${bytes(node.memory.total)}`, hist, 'mem');
-
+    setRow(refs, 'cpu', node.cpu.usage, fmtPct(node.cpu.usage), `${node.cpu.cores || '?'} 核`, hist);
+    setRow(refs, 'mem', node.memory.percent, fmtPct(node.memory.percent), fmtBytes(node.memory.used), hist);
+    const worst = (node.disks || []).reduce((a, d) => (d.percent > a.percent ? d : a), { percent: 0, mount: '' });
+    setRow(refs, 'disk', worst.percent,
+      worst.mount ? fmtPct(worst.percent) : '无数据', worst.mount || '', hist);
     if (node.swap.total > 0) {
-      setMetric(refs.metrics.swap, node.swap.percent,
-        `<b>${pct(node.swap.percent)}</b> · ${bytes(node.swap.used)} / ${bytes(node.swap.total)}`, hist, 'swap');
+      setRow(refs, 'swap', node.swap.percent, fmtPct(node.swap.percent), fmtBytes(node.swap.used), hist);
     } else {
-      setMetric(refs.metrics.swap, 0, '<span class="muted">未启用</span>', hist, 'swap');
-      refs.metrics.swap.bar.classList.add('idle');
-      refs.metrics.swap.spark.classList.add('idle');
+      setRow(refs, 'swap', 0, '未启用', '', hist, false);
     }
-
-    const disks = node.disks || [];
-    const worst = disks.reduce((a, d) => (d.percent > a.percent ? d : a), { percent: 0, mount: '' });
-    setMetric(refs.metrics.disk, worst.percent,
-      `<b>${pct(worst.percent)}</b>${worst.mount ? ` · ${esc(worst.mount)}` : ''}`, hist, 'disk');
-
-    const shown = disks.slice(0, 3);
-    let chips = shown.map((d) => `<span class="disk-chip" title="${esc(d.device || '')} · ${esc(d.fstype || '')}">
-      <span>${esc(d.mount)}</span><b>${pct(d.percent)}</b>
-      <span class="mini"><i style="width:${clamp(d.percent, 0, 100)}%"></i></span></span>`).join('');
-    if (disks.length > shown.length) chips += `<span class="disk-chip">+${disks.length - shown.length}</span>`;
-    if (!disks.length) chips = '<span class="disk-chip">无分区数据</span>';
-    refs.disks.innerHTML = chips;
-
-    refs.load.textContent = node.load
-      ? `load ${node.load.one.toFixed(2)} / ${node.load.five.toFixed(2)} / ${node.load.fifteen.toFixed(2)}`
-      : '';
-    refs.net.innerHTML = `<span class="down">↓ ${rate(node.network.rx_rate)}</span> <span class="up">↑ ${rate(node.network.tx_rate)}</span>`;
   }
 
-  function render(data) {
-    if (!data || !Array.isArray(data.nodes)) return;
-    state.nodes = data.nodes;
-    state.byId = new Map(data.nodes.map((n) => [n.id, n]));
-    state.lastUpdate = Date.now();
-    state.meta = Object.assign({}, state.meta, {
-      version: data.version, interval: data.interval,
-    });
+  function renderOverview() {
+    const nodes = state.nodes;
+    const stats = {
+      total: nodes.length,
+      online: nodes.filter((n) => n.online).length,
+      cpu: 0,
+      mem_used: 0,
+      mem_total: 0,
+      disk_used: 0,
+      disk_total: 0,
+    };
+    let cpuSum = 0;
+    for (const n of nodes) {
+      if (!n.online) continue;
+      cpuSum += n.cpu.usage || 0;
+      stats.mem_used += n.memory.used || 0;
+      stats.mem_total += n.memory.total || 0;
+      stats.disk_used += (n.disks || []).reduce((s, d) => s + d.used, 0);
+      stats.disk_total += (n.disks || []).reduce((s, d) => s + d.total, 0);
+    }
+    if (stats.online > 0) stats.cpu = cpuSum / stats.online;
+    renderSummary(stats);
+    $('empty').hidden = nodes.length > 0;
 
-    renderSummary(data.stats || { total: 0, online: 0, cpu: 0 });
-
-    $('empty').hidden = data.nodes.length > 0;
-
-    const ids = new Set();
-    for (const node of data.nodes) {
-      ids.add(node.id);
-      let refs = cards.get(node.id);
+    const seen = new Set();
+    nodes.forEach((node, index) => {
+      seen.add(node.id);
+      let refs = state.cards.get(node.id);
       if (!refs) {
-        refs = createCard(node);
-        cards.set(node.id, refs);
+        refs = createCard(node, index);
+        state.cards.set(node.id, refs);
       }
+      const sig = nodeSig(node);
+      if (state.cardSig.get(node.id) === sig) return;
+      state.cardSig.set(node.id, sig);
       updateCard(refs, node);
-    }
-    for (const [id, refs] of cards) {
-      if (!ids.has(id)) {
+      if (!REDUCED && refs.el.isConnected) {
+        refs.el.classList.add('fresh');
+        clearTimeout(refs.freshTimer);
+        refs.freshTimer = setTimeout(() => refs.el.classList.remove('fresh'), 650);
+      }
+    });
+    for (const [id, refs] of state.cards) {
+      if (!seen.has(id)) {
         refs.el.remove();
-        cards.delete(id);
+        state.cards.delete(id);
+        state.cardSig.delete(id);
       }
     }
-    // keep DOM order in sync with the server ordering
-    data.nodes.forEach((node, index) => {
-      const refs = cards.get(node.id);
-      if (refs && grid.children[index] !== refs.el) {
-        grid.insertBefore(refs.el, grid.children[index] || null);
+    nodes.forEach((node, index) => {
+      const refs = state.cards.get(node.id);
+      if (refs && $('nodes').children[index] !== refs.el) {
+        $('nodes').insertBefore(refs.el, $('nodes').children[index] || null);
       }
     });
 
-    $('ver').textContent = data.version || '—';
-    $('ivl').textContent = data.interval || 15;
-    $('footStats').textContent = `${data.stats.online}/${data.stats.total} 在线`;
-    $('updated').textContent = `共 ${data.stats.total} 个节点，${data.stats.online} 个在线 · 数据更新于 ${ago(data.server_time)}`;
+    $('updated').textContent = `共 ${stats.total} 个节点，${stats.online} 个在线 · 数据每 ${state.interval} 秒上报`;
+    document.title = 'ServerInfo · 服务器状态监控';
   }
 
-  function tick() {
-    if (!state.lastUpdate) return;
-    $('updated').textContent = `共 ${state.nodes.length} 个节点，${state.nodes.filter((n) => n.online).length} 个在线 · 数据更新于 ${ago(Math.floor(state.lastUpdate / 1000))}`;
-    for (const [id, refs] of cards) {
-      const node = state.byId.get(id);
-      if (node) refs.seen.textContent = node.online ? '刚刚更新' : `离线 · ${ago(node.last_seen)}`;
+  /* ------------------------------------------------------------------ */
+  /* detail                                                              */
+  /* ------------------------------------------------------------------ */
+  function animateBig(el, value, digits, suffix) {
+    const to = Number(value) || 0;
+    const from = Number(el.dataset.value || 0);
+    el.dataset.value = String(to);
+    if (REDUCED || from === to) {
+      el.innerHTML = `${to.toFixed(digits)}${suffix}`;
+      return;
     }
+    cancelAnimationFrame(el._anim);
+    const start = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - start) / 420);
+      const eased = 1 - Math.pow(1 - k, 3);
+      el.innerHTML = `${(from + (to - from) * eased).toFixed(digits)}${suffix}`;
+      if (k < 1) el._anim = requestAnimationFrame(step);
+    };
+    el._anim = requestAnimationFrame(step);
   }
 
-  /* ---------------- detail modal ---------------- */
-  const detailModal = $('detailModal');
-
-  function openDetail(id) {
-    const node = state.byId.get(id);
-    if (!node) return;
-    state.detailId = id;
-    renderDetail(node);
-    detailModal.hidden = false;
-    document.body.style.overflow = 'hidden';
-    api(`/api/nodes/${encodeURIComponent(id)}`)
-      .then((res) => { if (res && res.node) renderDetail(res.node); })
-      .catch(() => {});
-  }
-
-  function renderDetail(node) {
-    if (!node) return;
-    $('dHost').textContent = node.hostname || node.id;
-    $('dSub').textContent = [node.os_name || node.os, node.kernel, `${node.os}/${node.arch}`,
-      `agent ${node.agent_version}`].filter(Boolean).join(' · ');
-
-    const worst = (node.disks || []).reduce((a, d) => (d.percent > a.percent ? d : a), { percent: 0, mount: '—' });
-    const swapTotal = node.swap.total || 0;
-    const stats = [
-      ['CPU', node.cpu.usage, `${node.cpu.cores || '?'} 核 · ${shortModel(node.cpu.model) || '未知型号'}`],
-      ['内存', node.memory.percent, `${bytes(node.memory.used)} / ${bytes(node.memory.total)}`],
-      ['Swap', swapTotal ? node.swap.percent : 0, swapTotal ? `${bytes(node.swap.used)} / ${bytes(swapTotal)}` : '未启用'],
-      ['磁盘', worst.percent, worst.mount || '—'],
-    ];
-    $('dStats').innerHTML = stats.map(([label, value, fine]) => `
-      <div class="dstat" style="--accent:${ACCENTS[label === 'CPU' ? 'cpu' : label === '内存' ? 'mem' : label === 'Swap' ? 'swap' : 'disk']}">
-        <div class="metric-top"><span class="metric-name">${label}</span>
-          <span class="metric-value"><b>${pct(value)}</b></span></div>
-        <div class="bar ${level(value)}"><i style="width:${clamp(value, 0, 100)}%"></i></div>
-        <div class="fine">${esc(fine)}</div>
-      </div>`).join('');
-
-    drawChart(node.history || []);
-
-    const disks = node.disks || [];
-    $('dDisks').innerHTML = disks.length
-      ? disks.map((d) => `<tr>
-          <td>${esc(d.mount)}</td>
-          <td>${esc(d.device || '—')}</td>
-          <td>${esc(d.fstype || '—')}</td>
-          <td class="num">${bytes(d.used)} / ${bytes(d.total)}</td>
-          <td class="num pct ${level(d.percent)}">${pct(d.percent)}</td>
-        </tr>`).join('')
-      : '<tr><td colspan="5" class="muted">没有可用的分区数据</td></tr>';
-
-    $('dMeta').innerHTML = [
-      ['节点 ID', esc(node.id)],
-      ['首次接入', node.first_seen ? new Date(node.first_seen * 1000).toLocaleString('zh-CN') : '—'],
-      ['最后上报', `${ago(node.last_seen)}`],
-      ['运行时长', duration(node.uptime)],
-      ['负载 (1/5/15)', node.load ? `${node.load.one.toFixed(2)} / ${node.load.five.toFixed(2)} / ${node.load.fifteen.toFixed(2)}` : '不支持'],
-      ['网络累计', `↓ ${bytes(node.network.rx_bytes)} · ↑ ${bytes(node.network.tx_bytes)}`],
-      ['状态', node.online ? '在线' : '离线'],
-      ['CPU 型号', esc(node.cpu.model || '未知')],
-    ].map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('');
-
-    $('dDelete').hidden = !state.adminToken;
-  }
-
-  function drawChart(history) {
-    const svg = $('dChart');
-    const W = 100;
-    const H = 40;
-    const top = 3;
-    const bottom = 5.5;
-    const y = (v) => H - bottom - (clamp(v, 0, 100) / 100) * (H - top - bottom);
-    const parts = [];
-    for (const v of [0, 25, 50, 75, 100]) {
-      parts.push(`<line class="gridline" x1="0" x2="${W}" y1="${y(v).toFixed(2)}" y2="${y(v).toFixed(2)}"/>`);
-      parts.push(`<text class="axis-label" x="0.8" y="${(y(v) - 0.7).toFixed(2)}">${v}</text>`);
-    }
-    const series = [['cpu', 'cpu'], ['mem', 'mem'], ['disk', 'disk']];
-    if (history.length >= 2) {
-      for (const [key, cls] of series) {
-        let d = '';
-        history.forEach((point, i) => {
-          const x = (i / (history.length - 1)) * W;
-          d += `${i ? 'L' : 'M'}${x.toFixed(2)} ${y(point[key]).toFixed(2)}`;
-        });
-        parts.push(`<path class="series ${cls}" d="${d}"/>`);
+  function mergeDetailHistory(node) {
+    const incoming = node.history || [];
+    if (!state.detailHist.length) state.detailHist = incoming.slice();
+    else {
+      const last = state.detailHist[state.detailHist.length - 1].t;
+      if (incoming.length && incoming[incoming.length - 1].t > last) {
+        const add = incoming.filter((s) => s.t > last);
+        if (add.length) state.detailHist = state.detailHist.concat(add).slice(-240);
       }
-    } else {
-      parts.push(`<text class="axis-label" x="50" y="20" text-anchor="middle">正在采集历史数据…</text>`);
     }
-    svg.innerHTML = parts.join('');
+    return state.detailHist;
   }
 
-  /* ---------------- admin ---------------- */
+  function renderDetail() {
+    const id = state.route.id;
+    const node = state.byId.get(id);
+    if (!node) {
+      $('dHost').textContent = id;
+      $('dChips').innerHTML = '<span class="chip off">节点不存在或尚未上报</span>';
+      $('dSide').textContent = '';
+      $('dCores').innerHTML = '<div class="no-data">等待节点数据…</div>';
+      $('dCpuNum').innerHTML = '—';
+      $('dMemNum').textContent = '—';
+      $('dSwapNum').textContent = '—';
+      $('dCpuMeta').textContent = '';
+      $('dCpuModel').textContent = '';
+      $('dMemPct').textContent = '';
+      $('dSwapPct').textContent = '';
+      $('dNetNow').textContent = '';
+      $('dDiskNow').textContent = '';
+      $('dDisks').innerHTML = '';
+      $('dMemStack').innerHTML = '';
+      $('dMemLegend').innerHTML = '';
+      $('dNetLegend').innerHTML = '';
+      $('dInfo').innerHTML = '';
+      $('dLoad').innerHTML = '';
+      return;
+    }
+    const sig = nodeSig(node);
+    if (state.detailSig === sig && !state.animateCharts) {
+      return;
+    }
+    state.detailSig = sig;
+    const hist = mergeDetailHistory(node);
+    const chartAnim = state.animateCharts;
+    state.animateCharts = false;
+
+    $('dHost').textContent = shortHost(node.hostname || node.id);
+    $('dHost').title = node.hostname || node.id;
+    $('dChips').innerHTML = [
+      node.online ? '<span class="chip ok">在线</span>' : '<span class="chip off">离线</span>',
+      `<span class="chip">${esc(node.os_name || node.os || 'unknown')}</span>`,
+      node.kernel ? `<span class="chip">${esc(node.kernel)}</span>` : '',
+      `<span class="chip">${esc(node.arch || '')}</span>`,
+      `<span class="chip">Agent ${esc(node.agent_version || '—')}</span>`,
+    ].filter(Boolean).join('');
+    $('dSide').innerHTML = `${node.online ? '实时' : `最后上报 ${ago(node.last_seen)}`} · 运行 ${fmtUptime(node.uptime)}`;
+
+    // ---- CPU ----
+    const cpu = node.cpu || {};
+    animateBig($('dCpuNum'), cpu.usage, 1, '<small>%</small>');
+    $('dCpuModel').textContent = shortModel(cpu.model) || '—';
+    $('dCpuMeta').textContent = `${cpu.cores || '?'} 个逻辑处理器`;
+    renderCores(cpu, hist);
+    drawChart($('dCpuChart'), [{
+      color: '#5b8cff', fill: true,
+      points: hist.map((h) => ({ t: h.t, v: h.cpu })),
+    }], { max: 100, ticks: 4, animate: chartAnim, yFmt: (v) => `${Math.round(v)}%` });
+
+    // ---- memory ----
+    const mem = node.memory || {};
+    const memPct = Number(mem.percent) || 0;
+    $('dMemNum').innerHTML = `${fmtBytes(mem.used)}<small> / ${fmtBytes(mem.total)}</small>`;
+    $('dMemPct').textContent = fmtPct(memPct);
+    const total = Number(mem.total) || 1;
+    const cached = Number(mem.cached) || 0;
+    const buffers = Number(mem.buffers) || 0;
+    const used = Math.min(Number(mem.used) || 0, total);
+    const free = Math.max(0, total - used - cached - buffers);
+    const seg = (cls, v) => `<span class="${cls}" style="width:${clamp((v / total) * 100, 0, 100)}%"></span>`;
+    $('dMemStack').innerHTML = seg('s-used', used) + seg('s-cached', cached) + seg('s-buffers', buffers) + seg('s-free', free);
+    $('dMemLegend').innerHTML = [
+      ['#2dd4bf', '已用', fmtBytes(used)],
+      ['#1f7f78', '缓存', fmtBytes(cached)],
+      ['#3f5f8a', '缓冲', fmtBytes(buffers)],
+      ['#243040', '空闲', fmtBytes(free)],
+    ].map(([c, k, v]) => `<span class="item"><i style="background:${c}"></i>${k} <b>${v}</b></span>`).join('');
+    drawChart($('dMemChart'), [{
+      color: '#2dd4bf', fill: true,
+      points: hist.map((h) => ({ t: h.t, v: h.mem })),
+    }], { max: 100, ticks: 4, animate: chartAnim, yFmt: (v) => `${Math.round(v)}%` });
+
+    // ---- network ----
+    const net = node.network || {};
+    $('dNetNow').textContent = `↓ ${fmtRate(net.rx_rate)} · ↑ ${fmtRate(net.tx_rate)}`;
+    $('dNetLegend').innerHTML = [
+      ['#5b8cff', '下行', fmtRate(net.rx_rate)],
+      ['#a78bfa', '上行', fmtRate(net.tx_rate)],
+      ['#3b4657', '累计', `${fmtBytes(net.rx_bytes)} / ${fmtBytes(net.tx_bytes)}`],
+    ].map(([c, k, v]) => `<span class="item"><i style="background:${c}"></i>${k} <b>${v}</b></span>`).join('');
+    drawChart($('dNetChart'), [
+      { color: '#5b8cff', fill: true, points: hist.map((h) => ({ t: h.t, v: h.rx })) },
+      { color: '#a78bfa', fill: false, points: hist.map((h) => ({ t: h.t, v: h.tx })) },
+    ], { ticks: 3, animate: chartAnim, yFmt: (v) => fmtRate(v) });
+
+    // ---- disks ----
+    const disks = node.disks || [];
+    const diskUsed = disks.reduce((s, d) => s + d.used, 0);
+    const diskTotal = disks.reduce((s, d) => s + d.total, 0);
+    $('dDiskNow').textContent = diskTotal ? `${fmtBytes(diskUsed)} / ${fmtBytes(diskTotal)}` : '—';
+    $('dDisks').innerHTML = disks.length ? disks.slice().sort((a, b) => b.percent - a.percent).map((d) => `
+      <div class="disk-row">
+        <div class="disk-top">
+          <span><span class="dn">${esc(d.mount)}</span><span class="ds">${esc(d.fstype || '')} ${esc(d.device || '')}</span></span>
+          <span class="dv">${fmtBytes(d.used)} / ${fmtBytes(d.total)} · ${fmtPct(d.percent)}</span>
+        </div>
+        <div class="bar disk ${level(d.percent)}"><i style="width:${clamp(d.percent, 0, 100)}%"></i></div>
+      </div>`).join('') : '<div class="no-data">没有分区数据</div>';
+
+    // ---- swap ----
+    const swap = node.swap || {};
+    const swapPct = Number(swap.percent) || 0;
+    $('dSwapPct').textContent = swap.total ? fmtPct(swapPct) : '未启用';
+    $('dSwapNum').innerHTML = swap.total ? `${fmtBytes(swap.used)}<small> / ${fmtBytes(swap.total)}</small>` : '未启用';
+    $('dSwapBar').style.width = `${swap.total ? clamp(swapPct, 0, 100) : 0}%`;
+    drawChart($('dSwapChart'), [{
+      color: '#f87171', fill: true,
+      points: hist.map((h) => ({ t: h.t, v: h.swap })),
+    }], { max: 100, ticks: 2, animate: chartAnim, yFmt: (v) => `${Math.round(v)}%` });
+
+    // ---- key/value panels ----
+    const kv = (label, value, title) =>
+      `<div class="kv-row"><dt>${label}</dt><dd title="${esc(title || value)}">${value}</dd></div>`;
+    $('dInfo').innerHTML = [
+      kv('节点 ID', esc(node.id)),
+      kv('系统', esc(node.os_name || node.os || '—')),
+      kv('内核', esc(node.kernel || '—')),
+      kv('架构', esc(node.arch || '—')),
+      kv('Agent', esc(node.agent_version || '—')),
+      kv('首次接入', node.first_seen ? new Date(node.first_seen * 1000).toLocaleString('zh-CN') : '—'),
+      kv('最后上报', ago(node.last_seen)),
+    ].join('');
+    $('dLoad').innerHTML = [
+      kv('负载 1 分钟', node.load ? node.load.one.toFixed(2) : '不支持'),
+      kv('负载 5 分钟', node.load ? node.load.five.toFixed(2) : '不支持'),
+      kv('负载 15 分钟', node.load ? node.load.fifteen.toFixed(2) : '不支持'),
+      kv('网络累计', `↓ ${fmtBytes(net.rx_bytes)} · ↑ ${fmtBytes(net.tx_bytes)}`),
+      kv('采集间隔', `${state.interval} 秒`),
+      kv('状态', node.online ? '在线' : '离线'),
+    ].join('');
+
+    document.title = `${shortHost(node.hostname || node.id)} · ServerInfo`;
+  }
+
+  function coreTile(index) {
+    const el = document.createElement('div');
+    el.className = 'core';
+    el.style.setProperty('--i', String(index));
+    el.innerHTML = `<div class="cbar"><i></i></div><div class="cfoot"><span>CPU ${index}</span><b>—</b></div>`;
+    return el;
+  }
+
+  function renderCores(cpu, hist) {
+    const wrap = $('dCores');
+    const per = Array.isArray(cpu.per_core) ? cpu.per_core : [];
+    if (!per.length) {
+      wrap.innerHTML = '<div class="no-data">该 Agent 未上报每核数据（需要 v1.2.0+）</div>';
+      state.coreTiles = [];
+      return;
+    }
+    if (wrap.querySelector('.no-data')) wrap.innerHTML = '';
+    while (wrap.children.length > per.length) wrap.removeChild(wrap.lastElementChild);
+    while (wrap.children.length < per.length) wrap.appendChild(coreTile(wrap.children.length));
+    for (let i = 0; i < per.length; i++) {
+      const tile = wrap.children[i];
+      const bar = tile.querySelector('.cbar');
+      const fill = bar.querySelector('i');
+      const value = clamp(per[i], 0, 100);
+      fill.style.height = value > 0 ? `${Math.max(value, 2)}%` : '0%';
+      bar.className = `cbar ${level(value)}`.trim();
+      tile.querySelector('.cfoot b').textContent = fmtPctShort(value);
+    }
+    state.coreTiles = Array.from(wrap.children);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* canvas charts                                                       */
+  /* ------------------------------------------------------------------ */
+  const GRID = '#1c2431';
+  const AXIS = '#5d6a7c';
+  const CHART_FONT = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+  function sizeCanvas(canvas) {
+    const box = canvas.parentElement;
+    const w = Math.max(80, Math.floor(box.clientWidth));
+    const h = Math.max(40, Math.floor(box.clientHeight));
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    return { ctx, w, h };
+  }
+
+  function niceMax(v) {
+    if (!isFinite(v) || v <= 0) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    const f = v / exp;
+    const n = f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10;
+    return n * exp;
+  }
+
+  function drawChart(canvas, series, opts = {}) {
+    if (!canvas || !canvas.parentElement || canvas.parentElement.clientWidth === 0) return;
+    const { ctx, w, h } = sizeCanvas(canvas);
+    const padL = 40, padR = 8, padT = 8, padB = 18;
+    const iw = w - padL - padR;
+    const ih = h - padT - padB;
+    const all = series.flatMap((s) => s.points.map((p) => Number(p.v) || 0));
+    const hasData = all.length > 0;
+    const max = opts.max != null ? opts.max : niceMax(Math.max(...all, 1));
+    const yFmt = opts.yFmt || ((v) => `${Math.round(v)}`);
+    const ticks = opts.ticks || 4;
+    const stamps = series.find((x) => x.points.length > 1)?.points.map((p) => p.t) || [];
+
+    const paint = (reveal) => {
+      ctx.clearRect(0, 0, w, h);
+      ctx.font = CHART_FONT;
+      ctx.textBaseline = 'middle';
+
+      // horizontal grid + y labels (zero label skipped to stay clean)
+      for (let i = 0; i <= ticks; i++) {
+        const v = (max / ticks) * i;
+        const y = padT + ih - (i / ticks) * ih;
+        ctx.strokeStyle = GRID;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(padL, Math.round(y) + 0.5);
+        ctx.lineTo(padL + iw, Math.round(y) + 0.5);
+        ctx.stroke();
+        if (i === 0) continue;
+        ctx.fillStyle = AXIS;
+        ctx.textAlign = 'right';
+        ctx.fillText(yFmt(v), padL - 6, y);
+      }
+
+      if (!hasData) {
+        ctx.fillStyle = AXIS;
+        ctx.textAlign = 'center';
+        ctx.fillText('等待数据…', padL + iw / 2, padT + ih / 2);
+        return;
+      }
+
+      if (stamps.length > 1) {
+        ctx.fillStyle = AXIS;
+        ctx.textBaseline = 'top';
+        ctx.textAlign = 'left';
+        ctx.fillText(clock(stamps[0]), padL, h - padB + 5);
+        ctx.textAlign = 'right';
+        ctx.fillText(clock(stamps[stamps.length - 1]), padL + iw, h - padB + 5);
+      }
+
+      ctx.save();
+      if (reveal < 1) {
+        ctx.beginPath();
+        ctx.rect(0, 0, Math.max(1, w * reveal), h);
+        ctx.clip();
+      }
+
+      for (const s of series) {
+        const pts = s.points.filter((p) => isFinite(p.v));
+        if (!pts.length) continue;
+        const x = (i) => padL + (pts.length === 1 ? iw : (i / (pts.length - 1)) * iw);
+        const y = (v) => padT + ih - (clamp(v, 0, max) / max) * ih;
+
+        if (s.fill && pts.length > 1) {
+          ctx.beginPath();
+          ctx.moveTo(x(0), padT + ih);
+          pts.forEach((p, i) => ctx.lineTo(x(i), y(p.v)));
+          ctx.lineTo(x(pts.length - 1), padT + ih);
+          ctx.closePath();
+          ctx.fillStyle = `${s.color}1f`;
+          ctx.fill();
+        }
+        ctx.beginPath();
+        pts.forEach((p, i) => (i ? ctx.lineTo(x(i), y(p.v)) : ctx.moveTo(x(i), y(p.v))));
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 1.6;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+
+        const lastX = x(pts.length - 1);
+        const lastY = y(pts[pts.length - 1].v);
+        ctx.beginPath();
+        ctx.arc(lastX, lastY, 2.2, 0, Math.PI * 2);
+        ctx.fillStyle = s.color;
+        ctx.fill();
+      }
+      ctx.restore();
+    };
+
+    cancelAnimationFrame(canvas._anim);
+    if (opts.animate && !REDUCED) {
+      const start = performance.now();
+      const step = (now) => {
+        const k = Math.min(1, (now - start) / 480);
+        paint(1 - Math.pow(1 - k, 3));
+        if (k < 1) canvas._anim = requestAnimationFrame(step);
+      };
+      paint(0);
+      canvas._anim = requestAnimationFrame(step);
+    } else {
+      paint(1);
+    }
+  }
+
+  function drawSpark(canvas, values, color) {
+    if (!canvas) return;
+    const w = canvas.clientWidth || 58;
+    const h = canvas.clientHeight || 18;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const vals = (values || []).filter((v) => isFinite(v));
+    if (vals.length < 2) return;
+    const n = vals.length;
+    const px = (i) => (i / (n - 1)) * w;
+    const py = (v) => h - 1 - (clamp(v, 0, 100) / 100) * (h - 2);
+    ctx.beginPath();
+    vals.forEach((v, i) => (i ? ctx.lineTo(px(i), py(v)) : ctx.moveTo(px(i), py(v))));
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.2;
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* admin                                                               */
+  /* ------------------------------------------------------------------ */
   const adminModal = $('adminModal');
 
   function openAdmin() {
+    if (!state.adminEnabled) {
+      toast('服务端未启用管理 API', true);
+      return;
+    }
     adminModal.hidden = false;
     document.body.style.overflow = 'hidden';
     $('adminLogout').hidden = !state.adminToken;
@@ -497,6 +856,11 @@
       $('adminApp').hidden = true;
       setTimeout(() => $('adminTokenInput').focus(), 60);
     }
+  }
+
+  function closeAdmin() {
+    adminModal.hidden = true;
+    document.body.style.overflow = '';
   }
 
   async function adminLogin() {
@@ -533,16 +897,15 @@
     try {
       const data = await api('/api/admin/tokens');
       const tokens = data.tokens || [];
-      tbody.innerHTML = tokens.length
-        ? tokens.map((t) => `<tr data-id="${esc(t.id)}">
-            <td>${esc(t.id)}</td>
-            <td>${esc(t.label)}</td>
-            <td>${t.nodes && t.nodes.length ? t.nodes.map(esc).join(', ') : '<span class="muted">未绑定</span>'}</td>
-            <td class="num"><span class="row-actions">
-              <button class="ghost-btn sm" data-act="reset" type="button">解绑</button>
-              <button class="danger-btn" data-act="revoke" type="button">吊销</button>
-            </span></td></tr>`).join('')
-        : '<tr><td colspan="4" class="muted">还没有密钥，先生成一个吧。</td></tr>';
+      tbody.innerHTML = tokens.length ? tokens.map((t) => `<tr data-id="${esc(t.id)}">
+          <td>${esc(t.id)}</td>
+          <td>${esc(t.label)}</td>
+          <td>${t.nodes && t.nodes.length ? t.nodes.map(esc).join(', ') : '<span class="muted">未绑定</span>'}</td>
+          <td class="num"><span class="row-actions">
+            <button class="btn sm" data-act="reset" type="button">解绑</button>
+            <button class="btn sm danger" data-act="revoke" type="button">吊销</button>
+          </span></td></tr>`).join('')
+        : '<tr><td colspan="4" class="muted">还没有密钥，先生成一个。</td></tr>';
     } catch (err) {
       if (err.status === 401) { adminLogout(); toast('令牌已失效', true); }
       else tbody.innerHTML = `<tr><td colspan="4" class="muted">${esc(err.message)}</td></tr>`;
@@ -567,19 +930,10 @@
 
   function setSnipTab(tab) {
     state.snipTab = tab;
-    for (const btn of document.querySelectorAll('#snipTabs .tab')) {
+    document.querySelectorAll('#snipTabs .tab').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.tab === tab);
-    }
+    });
     $('snipValue').textContent = (state.snips && state.snips[tab]) || '—';
-  }
-
-  function copyText(text) {
-    const done = () => toast('已复制到剪贴板');
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-      return;
-    }
-    fallbackCopy(text, done);
   }
 
   function fallbackCopy(text, done) {
@@ -593,34 +947,52 @@
     ta.remove();
   }
 
-  async function deleteNode(id) {
-    if (!state.adminToken) return;
-    if (!confirm(`确定要移除节点 ${id} 吗？\nAgent 下次上报时若密钥仍有效会重新出现。`)) return;
-    try {
-      await api(`/api/admin/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
-      toast('节点已移除');
-      detailModal.hidden = true;
-      document.body.style.overflow = '';
-    } catch (err) { toast(err.message, true); }
+  function copyText(text) {
+    const done = () => toast('已复制到剪贴板');
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+      return;
+    }
+    fallbackCopy(text, done);
   }
 
-  /* ---------------- wiring ---------------- */
-  function closeModals() {
-    detailModal.hidden = true;
-    adminModal.hidden = true;
-    document.body.style.overflow = '';
+  let toastTimer = null;
+  function toast(message, isError = false) {
+    const node = $('toast');
+    node.textContent = message;
+    node.classList.toggle('error', !!isError);
+    node.hidden = false;
+    requestAnimationFrame(() => node.classList.add('show'));
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      node.classList.remove('show');
+      setTimeout(() => { node.hidden = true; }, 220);
+    }, 2400);
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* wiring                                                              */
+  /* ------------------------------------------------------------------ */
+  function tick() {
+    if (!state.lastUpdate) return;
+    if (state.route.name === 'overview') {
+      $('updated').textContent = `共 ${state.nodes.length} 个节点，${state.nodes.filter((n) => n.online).length} 个在线 · 数据每 ${state.interval} 秒上报`;
+    } else {
+      const node = state.byId.get(state.route.id);
+      if (node) {
+        $('dSide').innerHTML = `${node.online ? '实时' : '离线'} · 最后上报 ${ago(node.last_seen)} · 运行 ${fmtUptime(node.uptime)}`;
+      }
+      // charts use the full-resolution history; refresh it periodically while
+      // the live metrics keep arriving at the report interval
+      if (node && !document.hidden && Date.now() - state.lastFullFetch > 8000) {
+        loadFullHistory(state.route.id);
+      }
+    }
   }
 
   function bind() {
-    document.querySelectorAll('[data-close]').forEach((n) => n.addEventListener('click', closeModals));
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && (!detailModal.hidden || !adminModal.hidden)) closeModals();
-    });
-
-    $('adminBtn').addEventListener('click', () => {
-      if (!state.adminEnabled) { toast('服务端未启用管理 API', true); return; }
-      openAdmin();
-    });
+    $('adminBtn').addEventListener('click', openAdmin);
+    $('backBtn').addEventListener('click', goHome);
     $('adminLoginBtn').addEventListener('click', adminLogin);
     $('adminTokenInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') adminLogin(); });
     $('adminLogout').addEventListener('click', adminLogout);
@@ -636,7 +1008,7 @@
         try { await api(`/api/admin/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }); toast('密钥已吊销'); loadTokens(); }
         catch (err) { toast(err.message, true); }
       } else if (btn.dataset.act === 'reset') {
-        if (!confirm(`解绑密钥 ${id} 的节点绑定？下次上报会重新绑定到新节点。`)) return;
+        if (!confirm(`解绑密钥 ${id} 的节点绑定？下次上报会绑定到新节点。`)) return;
         try { await api(`/api/admin/tokens/${encodeURIComponent(id)}/reset`, { method: 'POST' }); toast('已解绑'); loadTokens(); }
         catch (err) { toast(err.message, true); }
       }
@@ -654,29 +1026,51 @@
       });
     });
 
-    $('dDelete').addEventListener('click', () => {
-      if (state.detailId) deleteNode(state.detailId);
+    document.querySelectorAll('[data-close]').forEach((n) => {
+      n.addEventListener('click', () => {
+        if (!adminModal.hidden) closeAdmin();
+      });
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !adminModal.hidden) closeAdmin();
+    });
+
+    window.addEventListener('hashchange', applyRoute);
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (state.route.name === 'node') {
+          state.detailSig = null;
+          renderDetail();
+        }
+      }, 150);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && state.lastSnapshot) applySnapshot(state.lastSnapshot);
     });
   }
 
   async function loadMeta() {
     try {
       const meta = await api('/api/meta');
-      state.meta = meta;
       state.adminEnabled = !!meta.admin_enabled;
-      $('ver').textContent = meta.version || '—';
-      $('ivl').textContent = meta.interval || 15;
-    } catch (_) { /* server may be starting */ }
+      state.version = meta.version || state.version;
+      state.interval = meta.interval || state.interval;
+      $('ver').textContent = state.version || '—';
+    } catch (_) { /* server may still be starting */ }
   }
 
   async function init() {
+    $('year').textContent = new Date().getFullYear();
     bind();
     await loadMeta();
+    try {
+      applySnapshot(await api('/api/nodes'));
+    } catch (_) { /* socket will deliver */ }
+    applyRoute();
     connect();
     setInterval(tick, 1000);
-    if (!state.nodes.length) {
-      try { render(await api('/api/nodes')); } catch (_) { /* ignore */ }
-    }
   }
 
   init();

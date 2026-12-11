@@ -30,16 +30,38 @@ func readCPUTimes() (cpuTimes, error) {
 	}
 	defer f.Close()
 
+	var out cpuTimes
+	gotTotal := false
 	sc := bufio.NewScanner(f)
-	if !sc.Scan() {
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 || !strings.HasPrefix(fields[0], "cpu") {
+			if gotTotal {
+				break
+			}
+			continue
+		}
+		idle, total, ok := parseCPULine(fields[1:])
+		if !ok {
+			continue
+		}
+		if fields[0] == "cpu" {
+			out.idle, out.total = idle, total
+			gotTotal = true
+			continue
+		}
+		out.cores = append(out.cores, cpuCore{idle: idle, total: total})
+	}
+	if !gotTotal {
 		return cpuTimes{}, os.ErrInvalid
 	}
-	fields := strings.Fields(sc.Text())
-	if len(fields) < 5 || fields[0] != "cpu" {
-		return cpuTimes{}, os.ErrInvalid
-	}
+	return out, nil
+}
+
+// parseCPULine parses "user nice system idle iowait irq softirq steal ...".
+func parseCPULine(fields []string) (idle, total uint64, ok bool) {
 	var vals []uint64
-	for _, s := range fields[1:] {
+	for _, s := range fields {
 		v, err := strconv.ParseUint(s, 10, 64)
 		if err != nil {
 			break
@@ -47,21 +69,19 @@ func readCPUTimes() (cpuTimes, error) {
 		vals = append(vals, v)
 	}
 	if len(vals) < 4 {
-		return cpuTimes{}, os.ErrInvalid
+		return 0, 0, false
 	}
-	// user nice system idle iowait irq softirq steal
-	var total uint64
 	for i, v := range vals {
 		if i > 7 {
 			break
 		}
 		total += v
 	}
-	idle := vals[3]
+	idle = vals[3]
 	if len(vals) > 4 {
 		idle += vals[4]
 	}
-	return cpuTimes{idle: idle, total: total}, nil
+	return idle, total, true
 }
 
 func readMeminfo() map[string]uint64 {

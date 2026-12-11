@@ -31,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Version = '1.1.0'
+$Version = '1.4.2'
 
 function Say  ([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   ([string]$m) { Write-Host " OK  $m" -ForegroundColor Green }
@@ -396,7 +396,7 @@ if ($Mode -ne 'agent') {
     "set `"SERVERINFO_DATA=$DataDir`"",
     "set `"SERVERINFO_DIST=$DownloadDir`"",
     "set `"SERVERINFO_ADMIN_TOKEN=$AdminToken`"",
-    'set "SERVERINFO_INTERVAL=15"'
+    'set "SERVERINFO_INTERVAL=5"'
   )
   if ($PublicUrl) { $lines += "set `"SERVERINFO_PUBLIC_URL=$PublicUrl`"" }
   $lines += "`"$ServerExe`" run"
@@ -437,7 +437,7 @@ if ($Mode -ne 'server') {
     '@echo off',
     "set `"SERVERINFO_SERVER=$ServerUrl`"",
     "set `"SERVERINFO_TOKEN=$Token`"",
-    'set "SERVERINFO_INTERVAL=15"',
+    'set "SERVERINFO_INTERVAL=5"',
     "`"$AgentExe`""
   )
   Set-Content -Path $agentLauncher -Value $lines -Encoding Default

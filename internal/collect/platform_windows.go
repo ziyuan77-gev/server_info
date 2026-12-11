@@ -4,6 +4,7 @@ package collect
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -15,6 +16,7 @@ var (
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	advapi32 = syscall.NewLazyDLL("advapi32.dll")
 	iphlpapi = syscall.NewLazyDLL("iphlpapi.dll")
+	ntdll    = syscall.NewLazyDLL("ntdll.dll")
 
 	procGetSystemTimes       = kernel32.NewProc("GetSystemTimes")
 	procGlobalMemoryStatusEx = kernel32.NewProc("GlobalMemoryStatusEx")
@@ -23,6 +25,7 @@ var (
 	procGetDriveTypeW        = kernel32.NewProc("GetDriveTypeW")
 	procGetDiskFreeSpaceExW  = kernel32.NewProc("GetDiskFreeSpaceExW")
 	procGetIfTable           = iphlpapi.NewProc("GetIfTable")
+	procNtQuerySystemInfo    = ntdll.NewProc("NtQuerySystemInformation")
 	procRegOpenKeyExW        = advapi32.NewProc("RegOpenKeyExW")
 	procRegQueryValueExW     = advapi32.NewProc("RegQueryValueExW")
 	procRegCloseKey          = advapi32.NewProc("RegCloseKey")
@@ -34,7 +37,21 @@ const (
 	driveFixed       = 3
 
 	ifTypeSoftwareLoopback = 24
+
+	systemProcessorPerfInfoClass = 8
 )
+
+// systemProcessorPerformanceInformation mirrors the Win32 struct returned for
+// SystemProcessorPerformanceInformation (48 bytes per logical processor).
+type systemProcessorPerformanceInformation struct {
+	IdleTime       int64
+	KernelTime     int64
+	UserTime       int64
+	DpcTime        int64
+	InterruptTime  int64
+	InterruptCount uint32
+	_              uint32
+}
 
 type filetime struct {
 	Low  uint32
@@ -96,7 +113,42 @@ func readCPUTimes() (cpuTimes, error) {
 		return cpuTimes{}, err
 	}
 	// Kernel time already includes idle time.
-	return cpuTimes{idle: idle.uint64(), total: kernel.uint64() + user.uint64()}, nil
+	return cpuTimes{
+		idle:  idle.uint64(),
+		total: kernel.uint64() + user.uint64(),
+		cores: readPerCoreTimes(),
+	}, nil
+}
+
+// readPerCoreTimes queries per-logical-processor idle/kernel/user counters.
+func readPerCoreTimes() []cpuCore {
+	n := runtime.NumCPU()
+	if n <= 0 {
+		return nil
+	}
+	buf := make([]systemProcessorPerformanceInformation, n)
+	var ret uint32
+	status, _, _ := procNtQuerySystemInfo.Call(
+		systemProcessorPerfInfoClass,
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(int(unsafe.Sizeof(buf[0]))*n),
+		uintptr(unsafe.Pointer(&ret)),
+	)
+	if int32(status) < 0 {
+		return nil
+	}
+	count := int(ret) / int(unsafe.Sizeof(buf[0]))
+	if count <= 0 || count > n {
+		count = n
+	}
+	cores := make([]cpuCore, 0, count)
+	for i := 0; i < count; i++ {
+		cores = append(cores, cpuCore{
+			idle:  uint64(buf[i].IdleTime),
+			total: uint64(buf[i].KernelTime + buf[i].UserTime),
+		})
+	}
+	return cores
 }
 
 func memoryStatus() (memoryStatusEx, error) {

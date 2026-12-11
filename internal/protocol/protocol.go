@@ -14,7 +14,7 @@ import (
 
 // Version is the public release version of both binaries.
 // It is a var so release builds can override it with -ldflags "-X ...".
-var Version = "1.1.0"
+var Version = "1.4.2"
 
 // Request headers used by the agent when pushing a report.
 const (
@@ -47,11 +47,12 @@ type Report struct {
 	Load    *Load   `json:"load,omitempty"`
 }
 
-// CPU holds processor utilisation and static info.
+// CPU holds processor utilisation, per-logical-core usage and static info.
 type CPU struct {
-	Usage float64 `json:"usage"`
-	Cores int     `json:"cores"`
-	Model string  `json:"model,omitempty"`
+	Usage   float64   `json:"usage"`
+	Cores   int       `json:"cores"`
+	Model   string    `json:"model,omitempty"`
+	PerCore []float64 `json:"per_core,omitempty"`
 }
 
 // Memory holds physical memory usage in bytes.

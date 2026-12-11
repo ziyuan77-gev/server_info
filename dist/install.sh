@@ -14,7 +14,7 @@
 # ============================================================
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.4.2"
 MODE=""
 SERVER_URL=""
 TOKEN=""
@@ -474,7 +474,7 @@ SERVERINFO_LISTEN=:${PORT}
 SERVERINFO_DATA=${DATA_DIR}
 SERVERINFO_DIST=${INSTALL_DIR}/downloads
 SERVERINFO_ADMIN_TOKEN=${ADMIN_TOKEN}
-SERVERINFO_INTERVAL=15
+SERVERINFO_INTERVAL=5
 EOF
   [ -n "$PUBLIC_URL" ] && echo "SERVERINFO_PUBLIC_URL=${PUBLIC_URL}" >>"$CONFIG_DIR/server.env"
   chmod 0640 "$CONFIG_DIR/server.env"
@@ -512,7 +512,7 @@ SERVERINFO_SERVER=${SERVER_URL}
 SERVERINFO_TOKEN=${TOKEN}
 EOF
   if [ "$MODE" = "both" ]; then
-    printf 'SERVERINFO_INTERVAL=15\n' >>"$CONFIG_DIR/agent.env"
+    printf 'SERVERINFO_INTERVAL=5\n' >>"$CONFIG_DIR/agent.env"
   fi
   chmod 0640 "$CONFIG_DIR/agent.env"
 fi

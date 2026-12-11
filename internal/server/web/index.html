@@ -3,112 +3,145 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ServerInfo · 服务器实时状态</title>
-<meta name="description" content="ServerInfo 探针：实时查看子服务器 CPU、内存、硬盘与 Swap 使用情况。">
-<meta name="theme-color" content="#050810">
+<title>ServerInfo · 服务器状态监控</title>
+<meta name="description" content="ServerInfo 探针：实时查看服务器 CPU、内存、磁盘、Swap 与逻辑处理器使用情况。">
+<meta name="theme-color" content="#0b0e14">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
-<div class="backdrop" aria-hidden="true">
-  <span class="orb orb-a"></span>
-  <span class="orb orb-b"></span>
-  <span class="orb orb-c"></span>
-  <span class="grid-lines"></span>
-</div>
-
 <header class="topbar">
-  <a class="brand" href="/">
-    <span class="brand-mark" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M2 12h4l2.5-7 3.5 14 3-9 2 2h5"/>
-      </svg>
-    </span>
-    <span class="brand-text"><b>ServerInfo</b><small>实时服务器探针</small></span>
-  </a>
-  <div class="topbar-actions">
-    <span class="live" id="live" data-state="connecting"><i></i><span id="liveText">连接中</span></span>
-    <button class="ghost-btn" id="adminBtn" type="button">管理</button>
+  <div class="topbar-inner">
+    <a class="brand" href="#/">
+      <span class="mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 12h4l2.5-7 3.5 14 3-9 2 2h5"/>
+        </svg>
+      </span>
+      <span class="brand-text"><b>ServerInfo</b><small>服务器状态监控</small></span>
+    </a>
+    <div class="top-actions">
+      <span class="conn" id="conn" data-state="connecting"><i></i><span id="connText">连接中</span></span>
+      <button class="btn" id="adminBtn" type="button">管理</button>
+    </div>
   </div>
 </header>
 
 <main class="page">
-  <section class="hero">
-    <div class="hero-copy">
-      <h1>集群总览</h1>
-      <p class="sub" id="updated">正在获取数据…</p>
+  <!-- ================= overview ================= -->
+  <section id="viewOverview">
+    <div class="page-head">
+      <div class="page-title">
+        <h1>集群总览</h1>
+        <p id="updated">正在获取数据…</p>
+      </div>
+      <div class="summary" id="summary"></div>
     </div>
-    <div class="summary" id="summary"></div>
+
+    <div class="nodes" id="nodes"></div>
+
+    <div class="empty" id="empty" hidden>
+      <h2>还没有节点接入</h2>
+      <p>在服务器上安装 Agent 后，这里会自动出现实时数据。</p>
+      <code>sudo bash install.sh --mode agent --server &lt;本机地址&gt; --token &lt;id.secret&gt;</code>
+    </div>
   </section>
 
-  <section id="nodes" class="grid" aria-live="polite"></section>
-
-  <section id="empty" class="empty" hidden>
-    <div class="empty-icon" aria-hidden="true">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-        <rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/>
-        <path d="M7 7.5h.01M7 16.5h.01"/>
-      </svg>
+  <!-- ================= detail ================= -->
+  <section id="viewDetail" hidden>
+    <div class="detail-head">
+      <button class="back-btn" id="backBtn" type="button" aria-label="返回总览">← 返回</button>
+      <div class="detail-title">
+        <h1 id="dHost">—</h1>
+        <div class="chips" id="dChips"></div>
+      </div>
+      <div class="detail-side" id="dSide"></div>
     </div>
-    <h2>还没有节点接入</h2>
-    <p>在子服务器上安装 Agent 后，这里会自动出现实时数据。</p>
-    <code class="hint">bash install.sh --mode agent --server &lt;本机地址&gt; --token &lt;id.secret&gt;</code>
+
+    <div class="detail-grid" id="detailGrid">
+      <article class="panel span-8">
+        <header class="panel-head">
+          <h2>CPU</h2>
+          <span class="panel-extra" id="dCpuModel"></span>
+        </header>
+        <div class="big-row">
+          <div class="big-num" id="dCpuNum">—<small>%</small></div>
+          <div class="big-meta" id="dCpuMeta"></div>
+        </div>
+        <div class="section-label">逻辑处理器</div>
+        <div class="cores" id="dCores"></div>
+        <div class="chart-box"><canvas id="dCpuChart"></canvas></div>
+      </article>
+
+      <article class="panel span-4 panel-grow">
+        <header class="panel-head">
+          <h2>内存</h2>
+          <span class="panel-extra" id="dMemPct"></span>
+        </header>
+        <div class="big-num" id="dMemNum">—</div>
+        <div class="stack" id="dMemStack"></div>
+        <div class="legend" id="dMemLegend"></div>
+        <div class="chart-box small"><canvas id="dMemChart"></canvas></div>
+      </article>
+
+      <article class="panel span-5">
+        <header class="panel-head">
+          <h2>网络</h2>
+          <span class="panel-extra" id="dNetNow"></span>
+        </header>
+        <div class="legend row" id="dNetLegend"></div>
+        <div class="chart-box"><canvas id="dNetChart"></canvas></div>
+      </article>
+
+      <article class="panel span-7">
+        <header class="panel-head">
+          <h2>磁盘</h2>
+          <span class="panel-extra" id="dDiskNow"></span>
+        </header>
+        <div class="disks" id="dDisks"></div>
+      </article>
+
+      <article class="panel span-4">
+        <header class="panel-head">
+          <h2>Swap</h2>
+          <span class="panel-extra" id="dSwapPct"></span>
+        </header>
+        <div class="big-num sm" id="dSwapNum">—</div>
+        <div class="bar"><i id="dSwapBar"></i></div>
+        <div class="chart-box tiny"><canvas id="dSwapChart"></canvas></div>
+      </article>
+
+      <article class="panel span-4">
+        <header class="panel-head"><h2>系统</h2></header>
+        <dl class="kv" id="dInfo"></dl>
+      </article>
+
+      <article class="panel span-4">
+        <header class="panel-head"><h2>运行状态</h2></header>
+        <dl class="kv" id="dLoad"></dl>
+      </article>
+    </div>
   </section>
 </main>
 
 <footer class="footer">
-  <span>ServerInfo <b id="ver">—</b></span>
-  <span class="dot-sep">·</span>
-  <span>访客只读 · 数据每 <b id="ivl">15</b> 秒刷新</span>
-  <span class="dot-sep">·</span>
-  <span id="footStats">—</span>
+  <div class="footer-inner">
+    <span>© <span id="year">2026</span> ServerInfo · All rights reserved</span>
+    <span class="sep">·</span>
+    <a href="https://github.com/ziyuan77-gev/server_info" target="_blank" rel="noopener noreferrer" title="ServerInfo GitHub 仓库">GitHub 仓库</a>
+    <span class="sep">·</span>
+    <span>v<span id="ver">—</span></span>
+    <span class="sep">·</span>
+    <span>访客只读</span>
+  </div>
 </footer>
 
-<!-- 节点详情 -->
-<div class="modal" id="detailModal" hidden>
-  <div class="modal-backdrop" data-close></div>
-  <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="dHost">
-    <header class="modal-head">
-      <div class="modal-title">
-        <h2 id="dHost">—</h2>
-        <p id="dSub" class="muted">—</p>
-      </div>
-      <button class="icon-btn" type="button" data-close aria-label="关闭">✕</button>
-    </header>
-    <div class="detail-body">
-      <div id="dStats" class="detail-stats"></div>
-      <div class="chart-wrap">
-        <div class="chart-head">
-          <h3>历史趋势</h3>
-          <div class="legend">
-            <span class="lg cpu">CPU</span><span class="lg mem">内存</span><span class="lg disk">磁盘</span>
-          </div>
-        </div>
-        <svg id="dChart" class="big-chart" viewBox="0 0 100 40" preserveAspectRatio="none"></svg>
-      </div>
-      <div class="table-wrap">
-        <h3>磁盘分区</h3>
-        <table class="table">
-          <thead><tr><th>挂载点</th><th>设备</th><th>文件系统</th><th class="num">已用 / 总量</th><th class="num">使用率</th></tr></thead>
-          <tbody id="dDisks"></tbody>
-        </table>
-      </div>
-      <dl class="detail-meta" id="dMeta"></dl>
-    </div>
-    <footer class="modal-foot">
-      <button class="danger-btn" id="dDelete" type="button" hidden>移除节点</button>
-      <span class="spacer"></span>
-      <button class="ghost-btn" type="button" data-close>关闭</button>
-    </footer>
-  </div>
-</div>
-
-<!-- 管理后台 -->
+<!-- ================= admin ================= -->
 <div class="modal" id="adminModal" hidden>
   <div class="modal-backdrop" data-close></div>
   <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
     <header class="modal-head">
-      <div class="modal-title">
+      <div>
         <h2 id="adminTitle">管理后台</h2>
         <p class="muted">签发 / 吊销 Agent 密钥，管理节点</p>
       </div>
@@ -122,7 +155,7 @@
           <input id="adminTokenInput" type="password" autocomplete="current-password" placeholder="服务器启动参数 -admin-token 的值">
         </label>
         <p class="muted small">令牌只保存在当前浏览器会话中。</p>
-        <button class="primary-btn" id="adminLoginBtn" type="button">进入管理</button>
+        <button class="btn primary" id="adminLoginBtn" type="button">进入管理</button>
       </div>
 
       <div id="adminApp" class="stack" hidden>
@@ -131,7 +164,7 @@
             <span>新密钥备注</span>
             <input id="newKeyLabel" type="text" placeholder="例如 web-1 / 香港-数据库" maxlength="40">
           </label>
-          <button class="primary-btn" id="createKeyBtn" type="button">生成密钥</button>
+          <button class="btn primary" id="createKeyBtn" type="button">生成密钥</button>
         </div>
 
         <div id="newKeyBox" class="keybox" hidden>
@@ -141,7 +174,7 @@
           </div>
           <div class="copy-row">
             <code id="newKeyValue">—</code>
-            <button class="ghost-btn sm" data-copy="newKeyValue" type="button">复制</button>
+            <button class="btn sm" data-copy="newKeyValue" type="button">复制</button>
           </div>
           <div class="tabs" id="snipTabs">
             <button class="tab active" data-tab="bash" type="button">Linux 一键</button>
@@ -150,36 +183,36 @@
           </div>
           <pre class="snippet"><code id="snipValue">—</code></pre>
           <div class="copy-row end">
-            <button class="ghost-btn sm" data-copy="snipValue" type="button">复制命令</button>
+            <button class="btn sm" data-copy="snipValue" type="button">复制命令</button>
           </div>
         </div>
 
         <div class="table-wrap">
           <h3>已签发密钥</h3>
-          <table class="table keys">
+          <table class="table">
             <thead><tr><th>ID</th><th>备注</th><th>绑定节点</th><th class="num">操作</th></tr></thead>
             <tbody id="keyTable"></tbody>
           </table>
         </div>
 
-        <div class="downloads">
+        <div class="dl-block">
           <h3>安装包 / 脚本</h3>
           <div class="dl-list">
             <a class="dl" href="/download/install.sh">install.sh<span>Linux 一键安装</span></a>
             <a class="dl" href="/download/install.ps1">install.ps1<span>Windows 一键安装</span></a>
-            <a class="dl" href="/download/serverinfo-server-linux-amd64">server · linux/amd64<span>服务端二进制</span></a>
-            <a class="dl" href="/download/serverinfo-server-windows-amd64.exe">server · windows/amd64<span>服务端二进制</span></a>
-            <a class="dl" href="/download/serverinfo-agent-linux-amd64">agent · linux/amd64<span>客户端二进制</span></a>
-            <a class="dl" href="/download/serverinfo-agent-windows-amd64.exe">agent · windows/amd64<span>客户端二进制</span></a>
+            <a class="dl" href="/download/serverinfo-agent-linux-amd64">agent · linux/amd64<span>客户端</span></a>
+            <a class="dl" href="/download/serverinfo-agent-windows-amd64.exe">agent · windows/amd64<span>客户端</span></a>
+            <a class="dl" href="/download/serverinfo-server-linux-amd64">server · linux/amd64<span>服务端</span></a>
+            <a class="dl" href="/download/serverinfo-server-windows-amd64.exe">server · windows/amd64<span>服务端</span></a>
           </div>
         </div>
       </div>
     </div>
 
     <footer class="modal-foot">
-      <button class="danger-btn" id="adminLogout" type="button" hidden>退出管理</button>
+      <button class="btn danger" id="adminLogout" type="button" hidden>退出管理</button>
       <span class="spacer"></span>
-      <button class="ghost-btn" type="button" data-close>关闭</button>
+      <button class="btn" type="button" data-close>关闭</button>
     </footer>
   </div>
 </div>

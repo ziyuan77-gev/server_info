@@ -20,17 +20,18 @@ import (
 
 // Config holds all server tunables.
 type Config struct {
-	Listen       string
-	DataDir      string
-	DownloadDir  string
-	AdminToken   string
-	OfflineAfter time.Duration
-	MaxHistory   int
-	Interval     int
-	PublicURL    string
-	TLSCert      string
-	TLSKey       string
-	Verbose      bool
+	Listen          string
+	DataDir         string
+	DownloadDir     string
+	AdminToken      string
+	OfflineAfter    time.Duration
+	MaxHistory      int
+	MaxHistoryBytes int64
+	Interval        int
+	PublicURL       string
+	TLSCert         string
+	TLSKey          string
+	Verbose         bool
 }
 
 // Server is the HTTP front end and node registry.
@@ -57,15 +58,18 @@ func New(cfg Config) (*Server, error) {
 		cfg.OfflineAfter = 90 * time.Second
 	}
 	if cfg.MaxHistory <= 0 {
-		cfg.MaxHistory = 180
+		cfg.MaxHistory = 240
+	}
+	if cfg.MaxHistoryBytes <= 0 || cfg.MaxHistoryBytes > MaxHistoryBytesCeiling {
+		cfg.MaxHistoryBytes = MaxHistoryBytesCeiling
 	}
 	if cfg.Interval <= 0 {
-		cfg.Interval = 15
+		cfg.Interval = 5
 	}
 	if cfg.DownloadDir == "" {
 		cfg.DownloadDir = "./dist"
 	}
-	store, err := NewStore(cfg.DataDir, cfg.MaxHistory, cfg.OfflineAfter)
+	store, err := NewStore(cfg.DataDir, cfg.MaxHistory, cfg.OfflineAfter, cfg.MaxHistoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +104,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/meta", s.handleMeta)
 	mux.HandleFunc("GET /api/nodes", s.handleNodes)
 	mux.HandleFunc("GET /api/nodes/{id}", s.handleNode)
-	mux.HandleFunc("GET /api/stream", s.handleStream)
+	mux.HandleFunc("GET /api/ws", s.handleWS)
 	mux.HandleFunc("POST /api/report", s.handleReport)
 	mux.HandleFunc("GET /download/{name}", s.handleDownload)
 
@@ -164,7 +168,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 func (s *Server) background(ctx context.Context) {
 	saveTicker := time.NewTicker(10 * time.Second)
-	pushTicker := time.NewTicker(2 * time.Second)
+	pushTicker := time.NewTicker(5 * time.Second)
 	defer saveTicker.Stop()
 	defer pushTicker.Stop()
 	for {
@@ -176,60 +180,7 @@ func (s *Server) background(ctx context.Context) {
 				log.Printf("[store] save failed: %v", err)
 			}
 		case <-pushTicker.C:
-			if s.hub.Count() == 0 {
-				continue
-			}
-			b, err := json.Marshal(s.snapshot(true, 60))
-			if err != nil {
-				continue
-			}
-			s.hub.Broadcast(b)
-		}
-	}
-}
-
-// Hub is a tiny fan-out broadcaster for SSE clients.
-type Hub struct {
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
-}
-
-func newHub() *Hub { return &Hub{subs: map[chan []byte]struct{}{}} }
-
-// Count returns the number of connected SSE clients.
-func (h *Hub) Count() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.subs)
-}
-
-// Subscribe registers a new client channel.
-func (h *Hub) Subscribe() chan []byte {
-	ch := make(chan []byte, 8)
-	h.mu.Lock()
-	h.subs[ch] = struct{}{}
-	h.mu.Unlock()
-	return ch
-}
-
-// Unsubscribe removes a client channel.
-func (h *Hub) Unsubscribe(ch chan []byte) {
-	h.mu.Lock()
-	if _, ok := h.subs[ch]; ok {
-		delete(h.subs, ch)
-		close(ch)
-	}
-	h.mu.Unlock()
-}
-
-// Broadcast sends to every subscriber, dropping slow consumers.
-func (h *Hub) Broadcast(b []byte) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for ch := range h.subs {
-		select {
-		case ch <- b:
-		default:
+			s.broadcastSnapshot()
 		}
 	}
 }
@@ -304,7 +255,7 @@ func (w *statusWriter) Flush() {
 
 func (s *Server) withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/stream" || r.URL.Path == "/healthz" {
+		if r.URL.Path == "/api/ws" || r.URL.Path == "/healthz" {
 			next.ServeHTTP(w, r)
 			return
 		}

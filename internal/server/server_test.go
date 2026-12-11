@@ -1,11 +1,17 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -364,7 +370,7 @@ func TestWebAssetsAndHealth(t *testing.T) {
 
 func TestStorePersistenceAndCap(t *testing.T) {
 	dir := t.TempDir()
-	st, err := NewStore(dir, 3, time.Minute)
+	st, err := NewStore(dir, 3, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
@@ -374,7 +380,7 @@ func TestStorePersistenceAndCap(t *testing.T) {
 	if err := st.SaveNow(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	reloaded, err := NewStore(dir, 3, time.Minute)
+	reloaded, err := NewStore(dir, 3, time.Minute, 0)
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
@@ -436,5 +442,163 @@ func TestNodeOwnedByAnotherKey(t *testing.T) {
 	tok, _ := srv.Tokens().Get("second")
 	if len(tok.Nodes) != 0 {
 		t.Fatalf("second key must stay unbound, got %v", tok.Nodes)
+	}
+}
+
+func TestWebSocketSnapshot(t *testing.T) {
+	srv, ts := testServer(t)
+	_, tokenString, _ := srv.Tokens().Create("ws-key", "ws-key")
+	if code, body := doJSON(t, signedRequest(t, ts.URL, tokenString, sampleReport("ws-node"))); code != http.StatusOK {
+		t.Fatalf("seed report failed: %d %v", code, body)
+	}
+
+	// a plain GET without the upgrade headers must be rejected
+	resp, err := http.Get(ts.URL + "/api/ws")
+	if err != nil {
+		t.Fatalf("plain GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("plain GET status = %d, want 400", resp.StatusCode)
+	}
+
+	addr := strings.TrimPrefix(ts.URL, "http://")
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "GET /api/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"+
+		"Connection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\n"+
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", addr)
+
+	br := bufio.NewReader(conn)
+	upgrade, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read handshake: %v", err)
+	}
+	defer upgrade.Body.Close()
+	if upgrade.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("handshake status = %d, want 101", upgrade.StatusCode)
+	}
+	if got := upgrade.Header.Get("Sec-WebSocket-Accept"); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Fatalf("accept key = %q", got)
+	}
+
+	var head [2]byte
+	if _, err := io.ReadFull(br, head[:]); err != nil {
+		t.Fatalf("read frame header: %v", err)
+	}
+	if head[0]&0x0f != 0x1 {
+		t.Fatalf("opcode = %d, want text", head[0]&0x0f)
+	}
+	if head[1]&0x80 != 0 {
+		t.Fatal("server frames must not be masked")
+	}
+	length := int64(head[1] & 0x7f)
+	switch length {
+	case 126:
+		var ext [2]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			t.Fatalf("length: %v", err)
+		}
+		length = int64(binary.BigEndian.Uint16(ext[:]))
+	case 127:
+		var ext [8]byte
+		if _, err := io.ReadFull(br, ext[:]); err != nil {
+			t.Fatalf("length: %v", err)
+		}
+		length = int64(binary.BigEndian.Uint64(ext[:]))
+	}
+	if length <= 0 || length > 1<<20 {
+		t.Fatalf("frame length = %d", length)
+	}
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(br, payload); err != nil {
+		t.Fatalf("read frame: %v", err)
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(payload, &snap); err != nil {
+		t.Fatalf("snapshot json: %v", err)
+	}
+	if len(snap.Nodes) != 1 || snap.Nodes[0].ID != "ws-node" {
+		t.Fatalf("unexpected snapshot: %+v", snap.Nodes)
+	}
+	if _, ok := srv.Store().Get("ws-node"); !ok {
+		t.Fatal("node missing")
+	}
+}
+
+func TestHistoryByteBudget(t *testing.T) {
+	dir := t.TempDir()
+	const budget = int64(64 << 10)
+	st, err := NewStore(dir, 1000, time.Minute, budget)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	for i := 0; i < 500; i++ {
+		if _, err := st.Apply(sampleReport("n1"), "k1"); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+	samples, limit := st.HistoryStats()
+	if limit != budget {
+		t.Fatalf("limit = %d, want %d", limit, budget)
+	}
+	// fileLimit = budget/2, one sample is budgeted at sampleCost bytes
+	maxSamples := int((budget / 2) / sampleCost)
+	if samples > maxSamples {
+		t.Fatalf("samples = %d, over budget of %d", samples, maxSamples)
+	}
+	if err := st.SaveNow(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "nodes.json"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if fi.Size() > budget/2 {
+		t.Fatalf("nodes.json = %d bytes, want <= %d", fi.Size(), budget/2)
+	}
+	// reload must keep the node and stay under the budget
+	st2, err := NewStore(dir, 1000, time.Minute, budget)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	n, ok := st2.Get("n1")
+	if !ok || len(n.History) == 0 {
+		t.Fatalf("history lost after reload: ok=%v len=%d", ok, len(n.History))
+	}
+}
+
+func TestStoreTrimsOversizedFileOnLoad(t *testing.T) {
+	dir := t.TempDir()
+	big, err := NewStore(dir, 800, time.Minute, 0)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	for i := 0; i < 800; i++ {
+		if _, err := big.Apply(sampleReport("n1"), "k1"); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+	if err := big.SaveNow(); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	const small = int64(32 << 10)
+	st, err := NewStore(dir, 800, time.Minute, small)
+	if err != nil {
+		t.Fatalf("NewStore(small): %v", err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, "nodes.json"))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if fi.Size() > small/2 {
+		t.Fatalf("trimmed file = %d bytes, want <= %d", fi.Size(), small/2)
+	}
+	if _, ok := st.Get("n1"); !ok {
+		t.Fatal("node lost while trimming")
 	}
 }
