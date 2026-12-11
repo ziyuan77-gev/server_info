@@ -49,16 +49,6 @@ CPU、内存、Swap、磁盘与网络，**访客可直接查看**，Agent 上报
 服务端只做两件事：校验 Agent 身份并存储快照；把快照通过 WebSocket 推给网页
 （新上报立即广播，另有 5 秒心跳刷新在线状态）。
 
-## 截图
-
-| 节点详情 | 管理后台 |
-| --- | --- |
-| ![detail](docs/dashboard-detail.png) | ![admin](docs/admin-panel.png) |
-
-| 移动端总览 | 移动端详情 |
-| --- | --- |
-| ![mobile](docs/dashboard-mobile.png) | ![mobile detail](docs/dashboard-mobile-detail.png) |
-
 ## 一键安装（推荐）
 
 安装脚本会根据发行包自身位置或服务端 `/download/` 下载对应架构的二进制，自动写配置、注册服务。
@@ -68,7 +58,7 @@ CPU、内存、Swap、磁盘与网络，**访客可直接查看**，Agent 上报
 
 ```bash
 # 交互式（推荐）：选择 1 同时安装 / 2 仅客户端 / 3 仅服务端
-curl -fsSL http://<服务器IP>:8080/download/install.sh -o install.sh
+curl -fsSL https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.3/install.sh -o install.sh
 sudo bash install.sh
 
 # 非交互：同时安装，Agent 上报到本机
@@ -126,7 +116,7 @@ journalctl -u serverinfo-agent -f       # 实时日志
 
 ```powershell
 # 交互式菜单
-iwr http://<服务器IP>:8080/download/install.ps1 -OutFile install.ps1
+iwr https://github.com/ziyuan77-gev/server_info/releases/download/v1.4.3/install.ps1 -OutFile install.ps1
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 # 非交互
