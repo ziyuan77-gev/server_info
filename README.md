@@ -4,8 +4,6 @@
 CPU、内存、Swap、磁盘与网络，**访客可直接查看**，Agent 上报使用 **HMAC 签名做身份校验**（不依赖 IP 白名单，
 动态 IP / NAT 环境同样可用）。
 
-![dashboard](docs/dashboard-desktop.png)
-
 ## 功能
 
 **服务端**
