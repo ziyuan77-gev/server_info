@@ -1,0 +1,9 @@
+* text=auto
+*.go    text eol=lf
+*.sh    text eol=lf
+*.ps1   text eol=crlf
+*.md    text eol=lf
+*.yml   text eol=lf
+*.exe   binary
+*.png   binary
+dist/serverinfo-* binary

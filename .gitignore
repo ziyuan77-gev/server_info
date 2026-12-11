@@ -1,0 +1,7 @@
+/data/
+*.log
+*.tmp
+/dist/*.sha256
+/tmp/
+/.idea/
+/.vscode/
