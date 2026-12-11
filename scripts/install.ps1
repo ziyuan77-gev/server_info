@@ -23,6 +23,7 @@ param(
   [string]$DataDir = "$env:ProgramData\ServerInfo",
   [string]$Source = '',
   [switch]$NoService,
+  [switch]$Update,
   [switch]$Uninstall,
   [switch]$Purge,
   [switch]$Yes
@@ -30,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Version = '1.0.0'
+$Version = '1.1.0'
 
 function Say  ([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   ([string]$m) { Write-Host " OK  $m" -ForegroundColor Green }
@@ -154,7 +155,7 @@ function Unregister-Task([string]$name) {
 # ------------------------------------------------------------
 $isAdmin = Test-Admin
 
-if ($Uninstall) {
+function Invoke-Uninstall {
   if (-not $isAdmin -and -not $NoService) { Die "请以管理员身份运行 PowerShell" }
   Say "卸载 ServerInfo"
   if ($isAdmin) {
@@ -175,6 +176,97 @@ if ($Uninstall) {
     Warn "保留数据目录 $DataDir（如需删除请加 -Purge）"
   }
   Ok "卸载完成"
+}
+
+if ($Uninstall) { Invoke-Uninstall; exit 0 }
+
+function Get-BinVersion([string]$exe, [string]$kind) {
+  if (-not (Test-Path $exe)) { return '' }
+  try {
+    if ($kind -eq 'server') { return ((& $exe version) | Out-String).Trim() }
+    return ((& $exe -version) | Out-String).Trim()
+  } catch { return '' }
+}
+
+function Invoke-Update {
+  $binDir = Join-Path $InstallDir 'bin'
+  $downloadDir = Join-Path $InstallDir 'downloads'
+  Ensure-Dir $downloadDir
+  $serverExe = Join-Path $binDir 'serverinfo-server.exe'
+  $agentExe = Join-Path $binDir 'serverinfo-agent.exe'
+  $haveServer = Test-Path $serverExe
+  $haveAgent = Test-Path $agentExe
+  $tasks = @(Get-ScheduledTask -TaskName 'ServerInfo *' -ErrorAction SilentlyContinue)
+  if (-not $haveServer -and -not $haveAgent -and $tasks.Count -eq 0) {
+    Die "在 $InstallDir 未检测到已安装的 ServerInfo"
+  }
+  if ($tasks.Count -gt 0 -and -not $isAdmin) {
+    Die "更新当前计划任务安装需要管理员权限，请以管理员身份运行 PowerShell"
+  }
+
+  Say '更新 ServerInfo（保留配置与数据）'
+  if ($isAdmin) {
+    foreach ($t in $tasks) { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue }
+  }
+  Get-Process serverinfo-server, serverinfo-agent -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+
+  # download fallback: the dashboard this agent reports to, then its local server
+  if (-not $ServerUrl -and (Test-Path (Join-Path $InstallDir 'run-agent.cmd'))) {
+    $m = Select-String -Path (Join-Path $InstallDir 'run-agent.cmd') -Pattern 'SERVERINFO_SERVER=(.+)$' | Select-Object -First 1
+    if ($m) { $ServerUrl = $m.Matches[0].Groups[1].Value.Trim() }
+  }
+  if (-not $ServerUrl -and (Test-Path (Join-Path $InstallDir 'run-server.cmd'))) {
+    $m = Select-String -Path (Join-Path $InstallDir 'run-server.cmd') -Pattern 'SERVERINFO_LISTEN=:(\d+)' | Select-Object -First 1
+    if ($m) { $ServerUrl = "http://127.0.0.1:$($m.Matches[0].Groups[1].Value)" }
+  }
+
+  $arch = Get-Arch
+  $tmp = Join-Path ([IO.Path]::GetTempPath()) ("si-update-" + [guid]::NewGuid().ToString('N'))
+  New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+
+  if ($haveServer) {
+    $name = "serverinfo-server-windows-$arch.exe"
+    $new = Join-Path $tmp $name
+    if (-not (Fetch-Artifact $name $new)) { Die "无法获取 $name，请用 -Source 指定" }
+    if (Test-Path $serverExe) { Copy-Item $serverExe "$serverExe.old" -Force }
+    Copy-Item $new $serverExe -Force
+    Ok (Get-BinVersion $serverExe 'server')
+    Copy-Item $serverExe (Join-Path $downloadDir $name) -Force -ErrorAction SilentlyContinue
+  }
+  if ($haveAgent) {
+    $name = "serverinfo-agent-windows-$arch.exe"
+    $new = Join-Path $tmp $name
+    if (-not (Fetch-Artifact $name $new)) { Die "无法获取 $name，请用 -Source 指定" }
+    if (Test-Path $agentExe) { Copy-Item $agentExe "$agentExe.old" -Force }
+    Copy-Item $new $agentExe -Force
+    Ok (Get-BinVersion $agentExe 'agent')
+    Copy-Item $agentExe (Join-Path $downloadDir $name) -Force -ErrorAction SilentlyContinue
+  }
+
+  foreach ($f in @('install.sh', 'install.ps1')) {
+    foreach ($d in @($SourceDir, $PSScriptRoot, (Join-Path $PSScriptRoot 'dist'), (Get-Location).Path, (Join-Path (Get-Location).Path 'dist'))) {
+      if ($d -and (Test-Path (Join-Path $d $f))) {
+        Copy-Item (Join-Path $d $f) (Join-Path $downloadDir $f) -Force
+        break
+      }
+    }
+  }
+  Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+
+  Say '重启服务'
+  if ($tasks.Count -gt 0 -and $isAdmin) {
+    foreach ($t in $tasks) { Start-ScheduledTask -TaskName $t.TaskName }
+  } else {
+    foreach ($cmd in @('run-server.cmd', 'run-agent.cmd')) {
+      $launcher = Join-Path $InstallDir $cmd
+      if ((Test-Path $launcher) -and ($haveServer -or $cmd -eq 'run-agent.cmd')) {
+        Start-Process -FilePath $launcher -WindowStyle Hidden
+      }
+    }
+  }
+  Start-Sleep -Seconds 1
+  Ok '更新完成（配置与数据未改动）'
   exit 0
 }
 
@@ -189,24 +281,35 @@ if (-not $isAdmin -and $NoService) {
 }
 
 $arch = Get-Arch
-if ($Mode) {
-  $Mode = $Mode.ToLower()
-  if (@('both', 'agent', 'server') -notcontains $Mode) { Die "-Mode 只能是 both / agent / server" }
-} else {
+
+if (-not $Mode -and -not $Update) {
   Write-Host ''
-  Write-Host '  ServerInfo 安装类型' -ForegroundColor White
+  Write-Host '  ServerInfo 管理' -ForegroundColor White
   Write-Host '    1) 同时安装：服务端 Dashboard + 客户端 Agent  (默认)'
   Write-Host '    2) 仅安装客户端 Agent        (把本机数据上报到已有服务端)'
   Write-Host '    3) 仅安装服务端 Dashboard    (对外提供网页，可接收多台 Agent)'
+  Write-Host '    4) 更新已安装的组件          (保留配置与数据)'
+  Write-Host '    5) 卸载'
   Write-Host ''
   $choice = Ask '请选择' '1'
   switch ($choice) {
     '1' { $Mode = 'both' }
     '2' { $Mode = 'agent' }
     '3' { $Mode = 'server' }
+    '4' { $Update = $true }
+    '5' { Invoke-Uninstall; exit 0 }
     default { Die "无效选择: $choice" }
   }
 }
+
+if ($Update) {
+  if (-not $isAdmin -and -not $NoService) { Die "更新系统服务需要管理员权限，或加 -NoService" }
+  Invoke-Update
+  exit 0
+}
+
+$Mode = $Mode.ToLower()
+if (@('both', 'agent', 'server') -notcontains $Mode) { Die "-Mode 只能是 both / agent / server" }
 Say "安装类型: $Mode  ·  平台: windows/$arch"
 
 if ($Mode -ne 'agent') {

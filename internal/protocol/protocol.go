@@ -14,7 +14,7 @@ import (
 
 // Version is the public release version of both binaries.
 // It is a var so release builds can override it with -ldflags "-X ...".
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 // Request headers used by the agent when pushing a report.
 const (

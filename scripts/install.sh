@@ -9,11 +9,12 @@
 #         --server http://1.2.3.4:8080 --token id.secret
 #    sudo bash install.sh --mode server --port 8080
 #    sudo bash install.sh --mode agent --server http://1.2.3.4:8080 --token id.secret
+#    sudo bash install.sh --update          # 升级二进制，保留配置与数据
 #    sudo bash install.sh --uninstall
 # ============================================================
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 MODE=""
 SERVER_URL=""
 TOKEN=""
@@ -22,9 +23,14 @@ ADMIN_TOKEN=""
 PUBLIC_URL=""
 SOURCE=""
 UNINSTALL=0
+UPDATE=0
 NO_SERVICE=0
+NO_AUTOSTART=0
 ASSUME_YES=0
 PURGE=0
+INSTALL_SET=0
+DATA_SET=0
+CONFIG_SET=0
 
 DEFAULT_INSTALL_DIR="/opt/serverinfo"
 DEFAULT_CONFIG_DIR="/etc/serverinfo"
@@ -59,8 +65,11 @@ ServerInfo installer ${VERSION}
   --source DIR|URL           二进制来源目录，或从服务端 /download 下载的地址
   --dir PATH                 安装目录（默认 ${DEFAULT_INSTALL_DIR}）
   --data DIR                 数据目录（默认 ${DEFAULT_DATA_DIR}）
+  --config DIR               配置目录（默认 ${DEFAULT_CONFIG_DIR}）
   --no-service               只安装文件与配置，不注册 systemd 服务
+  --no-autostart             用户级安装时不写入 crontab 自启
   --yes                      非交互模式，使用默认值
+  --update                   更新已安装的二进制（保留配置与数据）
   --uninstall                卸载
   --purge                    卸载时同时删除数据
   -h, --help                 显示帮助
@@ -83,10 +92,16 @@ while [ $# -gt 0 ]; do
     --public-url=*) PUBLIC_URL="${1#*=}"; shift ;;
     --source) SOURCE="${2:-}"; shift 2 ;;
     --source=*) SOURCE="${1#*=}"; shift ;;
-    --dir) INSTALL_DIR="${2:-}"; shift 2 ;;
-    --data) DATA_DIR="${2:-}"; shift 2 ;;
+    --dir) INSTALL_DIR="${2:-}"; INSTALL_SET=1; shift 2 ;;
+    --dir=*) INSTALL_DIR="${1#*=}"; INSTALL_SET=1; shift ;;
+    --data) DATA_DIR="${2:-}"; DATA_SET=1; shift 2 ;;
+    --data=*) DATA_DIR="${1#*=}"; DATA_SET=1; shift ;;
+    --config) CONFIG_DIR="${2:-}"; CONFIG_SET=1; shift 2 ;;
+    --config=*) CONFIG_DIR="${1#*=}"; CONFIG_SET=1; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
+    --no-autostart) NO_AUTOSTART=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
+    --update|--upgrade) UPDATE=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --purge) PURGE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -95,6 +110,16 @@ while [ $# -gt 0 ]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Non-root + --no-service installs into the user's home by default.
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+  if [ "$NO_SERVICE" -eq 0 ]; then
+    die "安装系统服务需要 root，请使用 sudo 运行（或加 --no-service 做用户级安装）"
+  fi
+  [ "$INSTALL_SET" -eq 1 ] || INSTALL_DIR="$HOME/serverinfo"
+  [ "$DATA_SET" -eq 1 ] || DATA_DIR="$INSTALL_DIR/data"
+  [ "$CONFIG_SET" -eq 1 ] || CONFIG_DIR="$INSTALL_DIR/config"
+fi
 
 require_root() {
   [ "${EUID:-$(id -u)}" -eq 0 ] || die "请使用 root 运行：sudo bash $0 $*"
@@ -178,15 +203,23 @@ http_ok() { # url
 # uninstall
 # ------------------------------------------------------------
 do_uninstall() {
-  require_root
+  if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "$NO_SERVICE" -eq 0 ]; then
+    die "卸载系统服务需要 root，请使用 sudo 运行"
+  fi
   say "卸载 ServerInfo"
-  if command -v systemctl >/dev/null 2>&1; then
+  if [ "${EUID:-$(id -u)}" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now serverinfo-server.service 2>/dev/null || true
     systemctl disable --now serverinfo-agent.service 2>/dev/null || true
     rm -f /etc/systemd/system/serverinfo-server.service /etc/systemd/system/serverinfo-agent.service
     systemctl daemon-reload 2>/dev/null || true
   fi
-  rm -f /etc/init.d/serverinfo-* 2>/dev/null || true
+  [ -x "$INSTALL_DIR/stop-all.sh" ] && "$INSTALL_DIR/stop-all.sh" >/dev/null 2>&1 || true
+  if command -v crontab >/dev/null 2>&1; then
+    if crontab -l 2>/dev/null | grep -Fq "$INSTALL_DIR/start-all.sh"; then
+      ( crontab -l 2>/dev/null | grep -Fv "$INSTALL_DIR/start-all.sh" ) | crontab - 2>/dev/null || true
+    fi
+  fi
+  if [ "${EUID:-$(id -u)}" -eq 0 ]; then rm -f /etc/init.d/serverinfo-* 2>/dev/null || true; fi
   rm -rf "$INSTALL_DIR" "$CONFIG_DIR"
   if [ "$PURGE" -eq 1 ]; then
     rm -rf "$DATA_DIR"
@@ -198,7 +231,126 @@ do_uninstall() {
   exit 0
 }
 
+# ------------------------------------------------------------
+# update (binaries only, config + data are kept)
+# ------------------------------------------------------------
+component_version() { # path kind
+  if [ "$2" = "server" ]; then "$1" version 2>/dev/null | head -1; else "$1" -version 2>/dev/null | head -1; fi
+}
+
+do_update() {
+  local have_server=0 have_agent=0
+  [ -x "$INSTALL_DIR/bin/serverinfo-server" ] && have_server=1
+  [ -x "$INSTALL_DIR/bin/serverinfo-agent" ] && have_agent=1
+  [ -f /etc/systemd/system/serverinfo-server.service ] && have_server=1
+  [ -f /etc/systemd/system/serverinfo-agent.service ] && have_agent=1
+  if [ "$have_server" -eq 0 ] && [ "$have_agent" -eq 0 ]; then
+    die "在 $INSTALL_DIR 未检测到已安装的 ServerInfo"
+  fi
+
+  say "更新 ServerInfo（保留配置与数据）"
+  say "停止旧进程"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop serverinfo-server.service 2>/dev/null || true
+    systemctl stop serverinfo-agent.service 2>/dev/null || true
+  fi
+  pkill -f "^${INSTALL_DIR}/bin/serverinfo-server" 2>/dev/null || true
+  pkill -f "^${INSTALL_DIR}/bin/serverinfo-agent" 2>/dev/null || true
+  sleep 1
+
+  # download fallback: the configured dashboard URL, then the local server
+  if [ -z "$SOURCE_URL" ] && [ -z "$SOURCE_DIR" ]; then
+    if [ -f "$CONFIG_DIR/agent.env" ]; then
+      local srv
+      srv="$(sed -n 's/^SERVERINFO_SERVER=//p' "$CONFIG_DIR/agent.env" | head -1)"
+      [ -n "$srv" ] && SOURCE_URL="${srv%/}"
+    fi
+    if [ -z "$SOURCE_URL" ] && [ -f "$CONFIG_DIR/server.env" ]; then
+      local listen port
+      listen="$(sed -n 's/^SERVERINFO_LISTEN=//p' "$CONFIG_DIR/server.env" | head -1)"
+      port="${listen##*:}"
+      [ -n "$port" ] && SOURCE_URL="http://127.0.0.1:$port"
+    fi
+  fi
+
+  local tmp arch run_user
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  arch="$(arch_name)"
+
+  install_bin() { # artifact dest kind
+    if ! fetch_artifact "$1" "$tmp/new"; then
+      die "无法获取 $1，请用 --source 指定新版本所在目录或 URL"
+    fi
+    if [ -f "$2" ]; then cp -p "$2" "$2.old"; fi
+    install -m 0755 "$tmp/new" "$2"
+    rm -f "$tmp/new"
+    ok "$(component_version "$2" "$3")"
+  }
+
+  if [ "$have_server" -eq 1 ]; then
+    install_bin "serverinfo-server-linux-${arch}" "$INSTALL_DIR/bin/serverinfo-server" server
+    cp -f "$INSTALL_DIR/bin/serverinfo-server" "$INSTALL_DIR/downloads/serverinfo-server-linux-${arch}" 2>/dev/null || true
+  fi
+  if [ "$have_agent" -eq 1 ]; then
+    install_bin "serverinfo-agent-linux-${arch}" "$INSTALL_DIR/bin/serverinfo-agent" agent
+    cp -f "$INSTALL_DIR/bin/serverinfo-agent" "$INSTALL_DIR/downloads/serverinfo-agent-linux-${arch}" 2>/dev/null || true
+  fi
+
+  # refresh the installer copies served by /download
+  local f d
+  for f in install.sh install.ps1; do
+    for d in "$SOURCE_DIR" "$SCRIPT_DIR" "$SCRIPT_DIR/dist" "$PWD" "$PWD/dist"; do
+      if [ -n "$d" ] && [ -f "$d/$f" ]; then cp -f "$d/$f" "$INSTALL_DIR/downloads/$f"; break; fi
+    done
+  done
+
+  run_user="root"
+  [ "$NO_SERVICE" -eq 0 ] && id -u "$SERVICE_USER" >/dev/null 2>&1 && run_user="$SERVICE_USER"
+  if [ "$run_user" != "root" ]; then
+    chown -R "$run_user":"$run_user" "$INSTALL_DIR" 2>/dev/null || true
+  fi
+
+  say "重启服务"
+  if [ -f /etc/systemd/system/serverinfo-server.service ] || [ -f /etc/systemd/system/serverinfo-agent.service ]; then
+    systemctl daemon-reload
+    [ -f /etc/systemd/system/serverinfo-server.service ] && systemctl restart serverinfo-server.service
+    [ -f /etc/systemd/system/serverinfo-agent.service ] && systemctl restart serverinfo-agent.service
+  elif [ -x "$INSTALL_DIR/start-all.sh" ]; then
+    "$INSTALL_DIR/start-all.sh" >/dev/null 2>&1 || true
+  fi
+  sleep 1
+  ok "更新完成（配置与数据未改动）"
+  exit 0
+}
+
+# ------------------------------------------------------------
+# interactive menu
+# ------------------------------------------------------------
+if [ -z "$MODE" ] && [ "$UNINSTALL" -eq 0 ] && [ "$UPDATE" -eq 0 ]; then
+  cat <<EOF
+
+  ${C_BOLD}ServerInfo 管理${C_RESET}
+    1) 同时安装：服务端 Dashboard + 客户端 Agent  ${C_DIM}(默认)${C_RESET}
+    2) 仅安装客户端 Agent        ${C_DIM}(把本机数据上报到已有服务端)${C_RESET}
+    3) 仅安装服务端 Dashboard    ${C_DIM}(对外提供网页，可接收多台 Agent)${C_RESET}
+    4) 更新已安装的组件          ${C_DIM}(保留配置与数据)${C_RESET}
+    5) 卸载
+
+EOF
+  choice="$(ask "请选择" "1")"
+  case "$choice" in
+    1) MODE="both" ;;
+    2) MODE="agent" ;;
+    3) MODE="server" ;;
+    4) UPDATE=1 ;;
+    5) UNINSTALL=1 ;;
+    *) die "无效选择: $choice" ;;
+  esac
+fi
+
 [ "$UNINSTALL" -eq 1 ] && do_uninstall
+[ "$UPDATE" -eq 1 ] && do_update
 
 # ------------------------------------------------------------
 # mode selection
@@ -211,32 +363,10 @@ case "${MODE,,}" in
   *) die "--mode 只能是 both / agent / server" ;;
 esac
 
-if [ -z "$MODE" ]; then
-  cat <<EOF
-
-  ${C_BOLD}ServerInfo 安装类型${C_RESET}
-    1) 同时安装：服务端 Dashboard + 客户端 Agent  ${C_DIM}(默认)${C_RESET}
-    2) 仅安装客户端 Agent        ${C_DIM}(把本机数据上报到已有服务端)${C_RESET}
-    3) 仅安装服务端 Dashboard    ${C_DIM}(对外提供网页，可接收多台 Agent)${C_RESET}
-
-EOF
-  choice="$(ask "请选择" "1")"
-  case "$choice" in
-    1) MODE="both" ;;
-    2) MODE="agent" ;;
-    3) MODE="server" ;;
-    *) die "无效选择: $choice" ;;
-  esac
-fi
-
 OS="$(uname -s)"
 [ "$OS" = "Linux" ] || die "此脚本用于 Linux（Windows 请使用 install.ps1）"
 ARCH="$(arch_name)"
 say "安装类型: ${C_BOLD}${MODE}${C_RESET}  ·  平台: linux/${ARCH}"
-
-if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "$NO_SERVICE" -eq 0 ]; then
-  die "安装 systemd 服务需要 root，请使用 sudo 运行"
-fi
 
 # ------------------------------------------------------------
 # prompt: server / token / port
@@ -465,28 +595,52 @@ EOF
   fi
   ok "systemd 服务已注册"
 else
-  # no systemd: provide manual start script
-  cat >"$INSTALL_DIR/start-all.sh" <<EOF
-#!/usr/bin/env bash
-# start ServerInfo without systemd (nohup)
-DIR="\$(cd "\$(dirname "\$0")" && pwd)"
-cd "\$DIR"
-set -a
-[ -f "${CONFIG_DIR}/server.env" ] && . "${CONFIG_DIR}/server.env"
-[ -f "${CONFIG_DIR}/agent.env" ] && . "${CONFIG_DIR}/agent.env"
-set +a
-pgrep -f "\$DIR/bin/serverinfo-server run" >/dev/null || nohup "\$DIR/bin/serverinfo-server" run >>"\$DIR/server.log" 2>&1 &
-pgrep -f "\$DIR/bin/serverinfo-agent" >/dev/null || nohup "\$DIR/bin/serverinfo-agent" >>"\$DIR/agent.log" 2>&1 &
-echo "started; logs in \$DIR/{server,agent}.log"
-EOF
+  # no systemd: generate start/stop helpers (+ user crontab autostart)
+  SERVER_START=""
+  AGENT_START=""
+  if [ "$MODE" != "agent" ]; then
+    SERVER_START='pgrep -f "^$DIR/bin/serverinfo-server" >/dev/null || nohup "$DIR/bin/serverinfo-server" run >>"$DIR/server.log" 2>&1 &'
+  fi
+  if [ "$MODE" != "server" ]; then
+    AGENT_START='pgrep -f "^$DIR/bin/serverinfo-agent" >/dev/null || nohup "$DIR/bin/serverinfo-agent" >>"$DIR/agent.log" 2>&1 &'
+  fi
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' '# start ServerInfo without systemd (nohup)'
+    printf '%s\n' 'DIR="$(cd "$(dirname "$0")" && pwd)"'
+    printf '%s\n' 'cd "$DIR"'
+    printf '%s\n' 'set -a'
+    printf '[ -f "%s" ] && . "%s"\n' "$CONFIG_DIR/server.env" "$CONFIG_DIR/server.env"
+    printf '[ -f "%s" ] && . "%s"\n' "$CONFIG_DIR/agent.env" "$CONFIG_DIR/agent.env"
+    printf '%s\n' 'set +a'
+    [ -n "$SERVER_START" ] && printf '%s\n' "$SERVER_START"
+    [ -n "$AGENT_START" ] && printf '%s\n' "$AGENT_START"
+    printf '%s\n' 'echo "started; logs in $DIR/{server,agent}.log"'
+  } >"$INSTALL_DIR/start-all.sh"
   chmod 0755 "$INSTALL_DIR/start-all.sh"
+
+  cat >"$INSTALL_DIR/stop-all.sh" <<EOF
+#!/usr/bin/env bash
+pkill -f "^${INSTALL_DIR}/bin/serverinfo-server" 2>/dev/null || true
+pkill -f "^${INSTALL_DIR}/bin/serverinfo-agent" 2>/dev/null || true
+echo stopped
+EOF
+  chmod 0755 "$INSTALL_DIR/stop-all.sh"
+
   if [ "$NO_SERVICE" -eq 1 ]; then
     say "已跳过 systemd 注册（--no-service）。手动启动: $INSTALL_DIR/start-all.sh"
+    if [ "${EUID:-$(id -u)}" -ne 0 ] && [ "$NO_AUTOSTART" -eq 0 ] && command -v crontab >/dev/null 2>&1; then
+      cron_line="@reboot $INSTALL_DIR/start-all.sh"
+      if ! crontab -l 2>/dev/null | grep -Fq "$INSTALL_DIR/start-all.sh"; then
+        { crontab -l 2>/dev/null || true; echo "$cron_line"; } | crontab -
+        ok "已写入用户 crontab 开机自启"
+      fi
+    fi
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+      "$INSTALL_DIR/start-all.sh" >/dev/null 2>&1 || true
+    fi
   else
     warn "未检测到 systemd，未注册开机自启。可手动运行: $INSTALL_DIR/start-all.sh"
-  fi
-
-  if [ "$NO_SERVICE" -eq 0 ]; then
     set -a
     # shellcheck disable=SC1090
     [ -f "$CONFIG_DIR/server.env" ] && . "$CONFIG_DIR/server.env"

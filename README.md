@@ -91,8 +91,26 @@ sudo bash install.sh --mode server --port 8080
 | `--admin-token TOKEN` | 管理令牌，缺省随机生成并打印 |
 | `--public-url URL` | 对外地址，用于生成安装命令 |
 | `--source DIR\|URL` | 二进制来源目录，或从服务端 `/download` 拉取 |
-| `--no-service` | 只安装文件与配置，不注册 systemd（容器/测试用） |
+| `--dir PATH` / `--data DIR` / `--config DIR` | 自定义安装/数据/配置目录 |
+| `--no-service` | 只安装文件与配置，不注册 systemd（容器/免 root 用） |
+| `--no-autostart` | 免 root 安装时不写入 crontab 自启 |
+| `--update` | **更新**已安装的二进制（保留配置、数据、密钥绑定） |
 | `--uninstall [--purge]` | 卸载（`--purge` 同时删除数据） |
+
+交互菜单里同样提供 `4) 更新` 与 `5) 卸载`。
+
+更新（只替换二进制并重启服务，配置/数据/密钥绑定全部保留）：
+
+```bash
+sudo bash install.sh --update --source ./dist   # 从本地发行包更新
+sudo bash install.sh --update                   # 或自动从当前服务端 /download 拉取
+```
+
+免 root（无 sudo）安装 Agent：加 `--no-service`，脚本会装到 `~/serverinfo`、写入用户 crontab 开机自启：
+
+```bash
+bash install.sh --mode agent --no-service --server https://info.example.com --token 'web1.xxxx'
+```
 
 安装完成后：
 
@@ -118,6 +136,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - 安装目录：`C:\Program Files\ServerInfo`，数据目录：`C:\ProgramData\ServerInfo`
 - 通过 **计划任务**（SYSTEM，开机自启，失败自动重启）托管，并自动放行入站端口
 - 管理：`Get-ScheduledTask -TaskName "ServerInfo *"`、`Stop-ScheduledTask -TaskName "ServerInfo Server"`
+- 更新：`.\install.ps1 -Update`（保留配置与数据）
 - 卸载：`.\install.ps1 -Uninstall [-Purge]`
 - 无管理员权限时可用 `-NoService` 做免服务安装（只落文件与配置，需自定义可写目录）
 
@@ -228,7 +247,7 @@ location / {
 
 ```bash
 export PATH="/path/to/go/bin:$PATH"
-bash scripts/build.sh 1.0.0        # 交叉编译全部目标到 dist/
+bash scripts/build.sh 1.1.0        # 交叉编译全部目标到 dist/
 make test                          # go test ./...
 make build                         # 本机平台 → bin/
 ```
@@ -263,6 +282,9 @@ go test ./... -v
 | Ubuntu 26.04 (WSL2) amd64：Linux 二进制采集（CPU/内存/Swap/磁盘/负载）、上报、静态资源、下载、SSE | 通过 |
 | Ubuntu：`install.sh --mode both`（systemd）安装、双服务自启、自动生成管理员令牌与 Agent 密钥、绑定校验、重启恢复、`--uninstall --purge` | 通过 |
 | Ubuntu：`install.sh --mode agent` / `--mode server` 单独安装、服务文件互不残留 | 通过 |
+| Ubuntu：`install.sh --update` 从 1.0.0 升到 1.1.0，配置/数据/密钥绑定保留、双服务自动重启 | 通过 |
+| Windows：`install.ps1 -Update` 免服务更新，配置与绑定保留、旧二进制备份 | 通过 |
+| 免 root：`install.sh --mode agent --no-service` 安装到 `~/serverinfo` + 用户 crontab 自启 | 通过 |
 | Linux 与 Windows 产物架构、静态链接、`-dump` 指标抽样 | 通过 |
 
 > 说明：Windows 计划任务注册需要管理员权限，本机测试以非管理员 `-NoService` 模式完成；

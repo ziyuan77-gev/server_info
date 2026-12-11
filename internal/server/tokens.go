@@ -121,9 +121,13 @@ func (ts *TokenStore) save() error {
 	if err != nil {
 		return err
 	}
+	// Remember the owner: `sudo serverinfo-server token create` runs as root,
+	// but the service user must still be able to read the keys afterwards.
+	uid, gid, hadOwner := fileOwner(ts.path)
 	if err := atomicWrite(ts.path, b, 0o600); err != nil {
 		return err
 	}
+	preserveOwner(ts.path, uid, gid, hadOwner)
 	if st, err := os.Stat(ts.path); err == nil {
 		ts.modTime = st.ModTime()
 	}
