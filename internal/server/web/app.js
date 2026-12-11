@@ -360,28 +360,49 @@
         fill: row.querySelector('.bar i'),
         spark: row.querySelector('.spark'),
         val: row.querySelector('.mval'),
+        valB: row.querySelector('.mval b'),
+        valSub: row.querySelector('.mval span'),
       };
     }
     el.addEventListener('click', () => openNode(node.id));
     return refs;
   }
 
-  function setRow(refs, key, percent, main, sub, hist, active = true) {
+  function setRow(refs, key, percent, sub, hist, active = true) {
     const r = refs.rows[key];
     const p = clamp(percent, 0, 100);
     r.fill.style.width = `${active ? p : 0}%`;
     r.bar.className = `bar ${key} ${level(p)}`.trim();
     if (!active) r.bar.classList.add('idle');
-    const changed = r.val.dataset.main !== main;
-    r.val.innerHTML = `<b>${esc(main)}</b><span>${esc(sub || '')}</span>`;
-    r.val.dataset.main = main;
-    if (changed && !REDUCED) {
-      const b = r.val.querySelector('b');
-      if (b) b.classList.add('bump');
+    if (active) {
+      tweenNumber(r.valB, p, (v) => `${v.toFixed(1)}%`);
+    } else {
+      cancelAnimationFrame(r.valB._raf);
+      r.valB.textContent = '未启用';
     }
+    r.valSub.textContent = sub || '';
     r.val.classList.toggle('idle', !active);
     drawSpark(r.spark, (hist || []).map((h) => h[key]), key === 'mem' ? '#2dd4bf'
       : key === 'disk' ? '#f5b942' : key === 'swap' ? '#f87171' : '#5b8cff');
+  }
+
+  function tweenNumber(el, to, fmt, duration = 650) {
+    const target = Number(to) || 0;
+    const from = Number(el.dataset.v || 0);
+    el.dataset.v = String(target);
+    if (REDUCED || from === target) {
+      el.textContent = fmt(target);
+      return;
+    }
+    cancelAnimationFrame(el._raf);
+    const start = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - start) / duration);
+      const eased = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+      el.textContent = fmt(from + (target - from) * eased);
+      if (k < 1) el._raf = requestAnimationFrame(step);
+    };
+    el._raf = requestAnimationFrame(step);
   }
 
   function updateCard(refs, node) {
@@ -400,15 +421,14 @@
     refs.net.innerHTML = `<span>↓ ${fmtRate(node.network.rx_rate)}</span>&nbsp; <span>↑ ${fmtRate(node.network.tx_rate)}</span>`;
 
     const hist = node.history || [];
-    setRow(refs, 'cpu', node.cpu.usage, fmtPct(node.cpu.usage), `${node.cpu.cores || '?'} 核`, hist);
-    setRow(refs, 'mem', node.memory.percent, fmtPct(node.memory.percent), fmtBytes(node.memory.used), hist);
+    setRow(refs, 'cpu', node.cpu.usage, `${node.cpu.cores || '?'} 核`, hist);
+    setRow(refs, 'mem', node.memory.percent, fmtBytes(node.memory.used), hist);
     const worst = (node.disks || []).reduce((a, d) => (d.percent > a.percent ? d : a), { percent: 0, mount: '' });
-    setRow(refs, 'disk', worst.percent,
-      worst.mount ? fmtPct(worst.percent) : '无数据', worst.mount || '', hist);
+    setRow(refs, 'disk', worst.percent, worst.mount || '无数据', hist);
     if (node.swap.total > 0) {
-      setRow(refs, 'swap', node.swap.percent, fmtPct(node.swap.percent), fmtBytes(node.swap.used), hist);
+      setRow(refs, 'swap', node.swap.percent, fmtBytes(node.swap.used), hist);
     } else {
-      setRow(refs, 'swap', 0, '未启用', '', hist, false);
+      setRow(refs, 'swap', 0, '', hist, false);
     }
   }
 
@@ -448,11 +468,6 @@
       if (state.cardSig.get(node.id) === sig) return;
       state.cardSig.set(node.id, sig);
       updateCard(refs, node);
-      if (!REDUCED && refs.el.isConnected) {
-        refs.el.classList.add('fresh');
-        clearTimeout(refs.freshTimer);
-        refs.freshTimer = setTimeout(() => refs.el.classList.remove('fresh'), 650);
-      }
     });
     for (const [id, refs] of state.cards) {
       if (!seen.has(id)) {
@@ -475,24 +490,6 @@
   /* ------------------------------------------------------------------ */
   /* detail                                                              */
   /* ------------------------------------------------------------------ */
-  function animateBig(el, value, digits, suffix) {
-    const to = Number(value) || 0;
-    const from = Number(el.dataset.value || 0);
-    el.dataset.value = String(to);
-    if (REDUCED || from === to) {
-      el.innerHTML = `${to.toFixed(digits)}${suffix}`;
-      return;
-    }
-    cancelAnimationFrame(el._anim);
-    const start = performance.now();
-    const step = (now) => {
-      const k = Math.min(1, (now - start) / 420);
-      const eased = 1 - Math.pow(1 - k, 3);
-      el.innerHTML = `${(from + (to - from) * eased).toFixed(digits)}${suffix}`;
-      if (k < 1) el._anim = requestAnimationFrame(step);
-    };
-    el._anim = requestAnimationFrame(step);
-  }
 
   function mergeDetailHistory(node) {
     const incoming = node.history || [];
@@ -515,9 +512,12 @@
       $('dChips').innerHTML = '<span class="chip off">节点不存在或尚未上报</span>';
       $('dSide').textContent = '';
       $('dCores').innerHTML = '<div class="no-data">等待节点数据…</div>';
-      $('dCpuNum').innerHTML = '—';
-      $('dMemNum').textContent = '—';
-      $('dSwapNum').textContent = '—';
+      $('dCpuVal').textContent = '—';
+      $('dCpuVal').dataset.v = '0';
+      $('dMemVal').textContent = '—';
+    $('dMemTotal').textContent = '—';
+      $('dSwapVal').textContent = '—';
+    $('dSwapTotal').textContent = '—';
       $('dCpuMeta').textContent = '';
       $('dCpuModel').textContent = '';
       $('dMemPct').textContent = '';
@@ -554,7 +554,7 @@
 
     // ---- CPU ----
     const cpu = node.cpu || {};
-    animateBig($('dCpuNum'), cpu.usage, 1, '<small>%</small>');
+    tweenNumber($('dCpuVal'), cpu.usage, (v) => v.toFixed(1), 620);
     $('dCpuModel').textContent = shortModel(cpu.model) || '—';
     $('dCpuMeta').textContent = `${cpu.cores || '?'} 个逻辑处理器`;
     renderCores(cpu, hist);
@@ -566,7 +566,8 @@
     // ---- memory ----
     const mem = node.memory || {};
     const memPct = Number(mem.percent) || 0;
-    $('dMemNum').innerHTML = `${fmtBytes(mem.used)}<small> / ${fmtBytes(mem.total)}</small>`;
+    tweenNumber($('dMemVal'), mem.used, fmtBytes, 620);
+    $('dMemTotal').textContent = fmtBytes(mem.total);
     $('dMemPct').textContent = fmtPct(memPct);
     const total = Number(mem.total) || 1;
     const cached = Number(mem.cached) || 0;
@@ -617,7 +618,14 @@
     const swap = node.swap || {};
     const swapPct = Number(swap.percent) || 0;
     $('dSwapPct').textContent = swap.total ? fmtPct(swapPct) : '未启用';
-    $('dSwapNum').innerHTML = swap.total ? `${fmtBytes(swap.used)}<small> / ${fmtBytes(swap.total)}</small>` : '未启用';
+    if (swap.total) {
+      tweenNumber($('dSwapVal'), swap.used, fmtBytes, 620);
+      $('dSwapTotal').textContent = fmtBytes(swap.total);
+    } else {
+      cancelAnimationFrame($('dSwapVal')._raf);
+      $('dSwapVal').textContent = '未启用';
+      $('dSwapTotal').textContent = '';
+    }
     $('dSwapBar').style.width = `${swap.total ? clamp(swapPct, 0, 100) : 0}%`;
     drawChart($('dSwapChart'), [{
       color: '#f87171', fill: true,

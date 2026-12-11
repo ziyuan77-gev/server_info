@@ -65,7 +65,7 @@
           <span class="panel-extra" id="dCpuModel"></span>
         </header>
         <div class="big-row">
-          <div class="big-num" id="dCpuNum">—<small>%</small></div>
+          <div class="big-num" id="dCpuNum"><span id="dCpuVal">—</span><small>%</small></div>
           <div class="big-meta" id="dCpuMeta"></div>
         </div>
         <div class="section-label">逻辑处理器</div>
@@ -78,7 +78,7 @@
           <h2>内存</h2>
           <span class="panel-extra" id="dMemPct"></span>
         </header>
-        <div class="big-num" id="dMemNum">—</div>
+        <div class="big-num" id="dMemNum"><span id="dMemVal">—</span><small> / <span id="dMemTotal">—</span></small></div>
         <div class="stack" id="dMemStack"></div>
         <div class="legend" id="dMemLegend"></div>
         <div class="chart-box small"><canvas id="dMemChart"></canvas></div>
@@ -106,7 +106,7 @@
           <h2>Swap</h2>
           <span class="panel-extra" id="dSwapPct"></span>
         </header>
-        <div class="big-num sm" id="dSwapNum">—</div>
+        <div class="big-num sm" id="dSwapNum"><span id="dSwapVal">—</span><small> / <span id="dSwapTotal">—</span></small></div>
         <div class="bar"><i id="dSwapBar"></i></div>
         <div class="chart-box tiny"><canvas id="dSwapChart"></canvas></div>
       </article>

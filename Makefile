@@ -1,4 +1,4 @@
-VERSION ?= 1.4.2
+VERSION ?= 1.4.3
 GO ?= go
 LDFLAGS := -s -w -X github.com/ziyuan77-gev/server_info/internal/protocol.Version=$(VERSION)
 

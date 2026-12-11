@@ -196,7 +196,6 @@ code, pre { font-family: var(--mono); }
   transition: border-color 0.15s, background 0.15s;
   min-width: 0;
 }
-.node-card.fresh { border-color: rgba(91, 140, 255, 0.55); }
 .node-card:hover { border-color: #2d3a4f; background: var(--panel-2); }
 .node-card.offline { opacity: 0.62; }
 
@@ -776,10 +775,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
   from { opacity: 0; transform: translateY(12px) scale(0.985); }
   to { opacity: 1; transform: none; }
 }
-@keyframes bump {
-  0% { color: var(--accent); text-shadow: 0 0 12px rgba(91, 140, 255, 0.45); }
-  100% { color: var(--text); }
-}
 @keyframes core-in {
   from { opacity: 0; transform: translateY(6px) scale(0.97); }
   to { opacity: 1; transform: none; }
@@ -793,7 +788,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
   transition: border-color 0.18s ease, background 0.18s ease, transform 0.22s var(--ease),
     box-shadow 0.22s ease;
 }
-.node-card.fresh { border-color: rgba(91, 140, 255, 0.55); }
 .node-card:hover {
   transform: translateY(-2px);
   box-shadow: 0 14px 34px -22px rgba(0, 0, 0, 0.95);
@@ -816,7 +810,6 @@ h1, h2, h3 { letter-spacing: -0.02em; }
   animation-delay: calc(var(--i, 0) * 22ms);
 }
 
-.mval b.bump { animation: bump 0.7s var(--ease); }
 
 .btn, .back-btn, .icon-btn, .tab { transition: border-color 0.15s, background 0.15s, color 0.15s, transform 0.12s var(--ease); }
 .btn:active, .back-btn:active, .icon-btn:active, .tab:active { transform: scale(0.97); }
@@ -824,11 +817,15 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .modal { animation: fade 0.18s ease both; }
 .modal-panel { animation: pop 0.26s var(--ease) both; }
 
-.core .cbar i, .bar i { transition: height 0.5s var(--ease), width 0.5s var(--ease), background 0.3s; }
+.core .cbar i, .bar i {
+  transition: height 0.7s cubic-bezier(0.33, 1, 0.68, 1),
+    width 0.7s cubic-bezier(0.33, 1, 0.68, 1), background 0.3s;
+}
 
 @media (prefers-reduced-motion: reduce) {
-  .view-anim, .node-card, .detail-grid.play > .panel, .core, .modal, .modal-panel,
-  .mval b.bump { animation: none !important; }
+  .view-anim, .node-card, .detail-grid.play > .panel, .core, .modal, .modal-panel {
+    animation: none !important;
+  }
 }
 
 @media (max-width: 600px) {
