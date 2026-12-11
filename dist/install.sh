@@ -14,7 +14,7 @@
 # ============================================================
 set -euo pipefail
 
-VERSION="1.4.3"
+VERSION="1.4.4"
 MODE=""
 SERVER_URL=""
 TOKEN=""

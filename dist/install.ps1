@@ -31,7 +31,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Version = '1.4.3'
+$Version = '1.4.4'
 
 function Say  ([string]$m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Ok   ([string]$m) { Write-Host " OK  $m" -ForegroundColor Green }
